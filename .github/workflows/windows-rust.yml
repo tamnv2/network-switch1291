@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - 'NetworkSwitch1291_public_source.zip'
+      - '.github/workflows/windows-rust.yml'
 permissions:
   contents: read
 jobs:
@@ -20,6 +21,20 @@ jobs:
           $expected = 'e11cd68ced411a6a938519984f0a704225dc3cf1c2f90a2a04b2563b1c9c6151'
           if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Source checksum mismatch.' }
           Expand-Archive -LiteralPath $archive -DestinationPath build-source
+      - name: Apply reviewed Hyper connector compatibility patch
+        working-directory: build-source
+        shell: pwsh
+        run: |
+          $manifest = Get-Content Cargo.toml -Raw
+          if ($manifest -match '(?m)^tower\s*=') { throw 'Unexpected existing tower dependency' }
+          if (-not $manifest.Contains('[dependencies]')) { throw 'Missing dependency section' }
+          $manifest = $manifest.Replace('[dependencies]', "[dependencies]`r`ntower = { version = `"0.4`", features = [`"util`"] }")
+          [IO.File]::WriteAllText((Join-Path $PWD 'Cargo.toml'), $manifest)
+          $source = Get-Content src/net.rs -Raw
+          $before = 'let connector=service_fn(move|uri:Uri|'
+          if (-not $source.Contains($before)) { throw 'Expected connector expression missing' }
+          $source = $source.Replace($before, 'let connector=tower::service_fn(move|uri:Uri|')
+          [IO.File]::WriteAllText((Join-Path $PWD 'src/net.rs'), $source)
       - name: Setup Rust MSVC
         shell: pwsh
         run: |
