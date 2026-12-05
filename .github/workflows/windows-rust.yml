@@ -34,6 +34,9 @@ jobs:
           $before = 'let connector=service_fn(move|uri:Uri|'
           if (-not $source.Contains($before)) { throw 'Expected connector expression missing' }
           $source = $source.Replace($before, 'let connector=tower::service_fn(move|uri:Uri|')
+          $before = 'let connector=tower::service_fn(move|uri:Uri|{let dc=dc.clone();async move{dc.connect(uri,false).await}});'
+          if (-not $source.Contains($before)) { throw 'Expected connector future expression missing' }
+          $source = $source.Replace($before, 'let connector=tower::service_fn(move|uri:Uri|{let dc=dc.clone();Box::pin(async move{dc.connect(uri,false).await})});')
           [IO.File]::WriteAllText((Join-Path $PWD 'src/net.rs'), $source)
       - name: Setup Rust MSVC
         shell: pwsh
