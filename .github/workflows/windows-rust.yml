@@ -1,0 +1,67 @@
+name: Windows Rust candidate
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'NetworkSwitch1291_public_source.zip'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Validate and extract approved source
+        shell: pwsh
+        run: |
+          $archive = 'NetworkSwitch1291_public_source.zip'
+          if (-not (Test-Path $archive)) { throw 'Approved source archive is missing.' }
+          $expected = 'e11cd68ced411a6a938519984f0a704225dc3cf1c2f90a2a04b2563b1c9c6151'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Source checksum mismatch.' }
+          Expand-Archive -LiteralPath $archive -DestinationPath build-source
+      - name: Setup Rust MSVC
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'rustup failed' }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { throw 'rustup default failed' }
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'target setup failed' }
+          rustc -Vv
+          cargo -V
+      - name: Check test and build candidate
+        working-directory: build-source
+        shell: pwsh
+        run: ./Build-Windows-x64.ps1
+      - name: Collect build evidence
+        working-directory: build-source
+        shell: pwsh
+        run: |
+          $exe = 'dist/NetworkSwitch1291_1.1.0_Rust_x64.exe'
+          if (-not (Test-Path $exe)) { throw 'Expected EXE missing' }
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  NetworkSwitch1291_1.1.0_Rust_x64.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Copy-Item Cargo.lock dist/Cargo.lock
+          "commit=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; runner=$env:RUNNER_OS" | Set-Content dist/BUILD_METADATA.txt
+          rustc -Vv | Add-Content dist/BUILD_METADATA.txt
+          cargo -V | Add-Content dist/BUILD_METADATA.txt
+          Compress-Archive -Path Cargo.toml,Cargo.lock,build.rs,src,assets,Build-Windows-x64.ps1,README.md,ACCEPTANCE.md -DestinationPath dist/NetworkSwitch1291_Built_Source.zip
+      - name: Upload candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: NetworkSwitch1291-Rust-1.1.0-candidate-${{ github.run_id }}
+          path: build-source/dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: failed-build-evidence-${{ github.run_id }}
+          path: |
+            build-source/Cargo.lock
+            build-source/dist/BUILD_RESULT.txt
+          if-no-files-found: warn
+          retention-days: 7
