@@ -1,0 +1,51 @@
+name: Publish verified Rust RC
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-rust-rc.yml'
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Verify successful candidate and download
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = 'tamnv2/network-switch1291'
+          $run = '47501530307'
+          $sha = '2db4720a4318da9681c63610eb39f37441193557'
+          $r = gh api "repos/$repo/actions/runs/$run" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $r.conclusion -ne 'success' -or $r.head_sha -ne $sha) { throw 'Candidate build not verified' }
+          gh run download $run --repo $repo --name 'NetworkSwitch1291-Rust-1.1.0-candidate-47501530307' --dir candidate
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          $exe = 'candidate/NetworkSwitch1291_1.1.0_Rust_x64.exe'
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne 'eefbc164048f0cce4eb02d59e79c1daca2beee7040d592980ac211615833bc36') { throw 'Binary hash mismatch' }
+          $b = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+          if ($b.Length -lt 256 -or $b[0] -ne 77 -or $b[1] -ne 90) { throw 'Invalid executable' }
+          $pe = [BitConverter]::ToInt32($b,60)
+          if ([BitConverter]::ToUInt32($b,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($b,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($b,$pe+24) -ne 0x20b -or [BitConverter]::ToUInt16($b,$pe+24+68) -ne 2) { throw 'Not Windows x64 GUI PE' }
+          foreach ($file in @('Cargo.lock','SHA256SUMS.txt','NetworkSwitch1291_Built_Source.zip','BUILD_METADATA.txt','BUILD_RESULT.txt')) {
+            if (-not (Test-Path "candidate/$file")) { throw "Missing required evidence: $file" }
+          }
+          Write-Host "Verified SHA256: $hash"
+          Write-Host 'PE AMD64 GUI verified.'
+      - name: Publish release candidate only
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = 'tamnv2/network-switch1291'
+          $tag = 'v1.1.0-rc.1'
+          $notes = @'
+          Rust Windows x64 portable release candidate. CI cargo check, test (6 passed), and optimized release build succeeded. PE x64 GUI and binary SHA256 verified. The package is unsigned. Real-device Windows GUI, network behavior, migration, performance and acceptance remain unverified. This is NOT an official production release.
+          Build: https://github.com/tamnv2/network-switch1291/actions/runs/47501530307
+          '@
+          gh release create $tag --repo $repo --target '2db4720a4318da9681c63610eb39f37441193557' --title 'Network Switch 1291 - Rust 1.1.0 RC1' --notes $notes --prerelease candidate/NetworkSwitch1291_1.1.0_Rust_x64.exe candidate/NetworkSwitch1291_Built_Source.zip candidate/Cargo.lock candidate/SHA256SUMS.txt candidate/BUILD_METADATA.txt candidate/BUILD_RESULT.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Release publish failed' }
