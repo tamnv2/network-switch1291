@@ -1,0 +1,115 @@
+name: Network Switch 1291 Rust 1.1.3 RC
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'NetworkSwitch1291_1.1.3_UI_Rust_Source.zip'
+      - '.github/workflows/windows-rust-1.1.3.yml'
+permissions:
+  contents: read
+concurrency:
+  group: network-switch-1.1.3
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify approved source and extract
+        shell: pwsh
+        run: |
+          $archive = 'NetworkSwitch1291_1.1.3_UI_Rust_Source.zip'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'ecc4074d7db88120ee7e9a200db542098a0aefecabfce0ccefbfdbf1ef12af4e') { throw 'Source hash mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath build-source
+      - name: Use previous verified Rust toolchain and dependency lock
+        working-directory: build-source
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust setup failed' }
+          rustup default 1.100.1
+          if ($LASTEXITCODE -ne 0) { throw 'Rust selection failed' }
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Target setup failed' }
+          gh release download v1.1.2-rc.1 --repo $env:GITHUB_REPOSITORY --pattern Cargo.lock --dir .
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path Cargo.lock)) { throw 'Previous lock unavailable' }
+          $prior = (Get-Content Cargo.lock -Raw).Replace("`r`n","`n")
+          $old = "name = `"network-switch1291`"`nversion = `"1.1.2`""
+          if (-not $prior.Contains($old)) { throw 'Unexpected previous package version' }
+          cargo update --workspace
+          if ($LASTEXITCODE -ne 0) { throw 'Lock update failed' }
+          $expected = $prior.Replace($old, "name = `"network-switch1291`"`nversion = `"1.1.3`"")
+          $actual = (Get-Content Cargo.lock -Raw).Replace("`r`n","`n")
+          if ($expected.Trim() -ne $actual.Trim()) { throw 'Dependency lock changed beyond root version; review required' }
+          rustc -Vv
+          cargo -V
+      - name: Check test and build
+        working-directory: build-source
+        shell: pwsh
+        run: ./Build-Windows-x64.ps1
+      - name: Validate PE and collect output
+        working-directory: build-source
+        shell: pwsh
+        run: |
+          $exe = 'dist/NetworkSwitch1291_1.1.3_Rust_x64.exe'
+          if (-not (Test-Path $exe)) { throw 'EXE missing' }
+          $b = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+          if ($b.Length -lt 256 -or $b[0] -ne 77 -or $b[1] -ne 90) { throw 'Invalid PE' }
+          $pe = [BitConverter]::ToInt32($b,60)
+          if ([BitConverter]::ToUInt32($b,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($b,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($b,$pe+24) -ne 0x20b -or [BitConverter]::ToUInt16($b,$pe+24+68) -ne 2) { throw 'Not Windows x64 GUI PE' }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  NetworkSwitch1291_1.1.3_Rust_x64.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Copy-Item Cargo.lock dist/Cargo.lock
+          "commit=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; runner=$env:RUNNER_OS" | Set-Content dist/BUILD_METADATA.txt
+          rustc -Vv | Add-Content dist/BUILD_METADATA.txt
+          cargo -V | Add-Content dist/BUILD_METADATA.txt
+          Compress-Archive -Path Cargo.toml,Cargo.lock,build.rs,src,assets,Build-Windows-x64.ps1,README.md,ACCEPTANCE.md,SOFTWARE_INFORMATION.txt,UI_DESIGN_README.md,ui_layout.json -DestinationPath dist/NetworkSwitch1291_Built_Source.zip
+          Write-Host "Verified SHA256: $hash; PE AMD64 GUI."
+      - name: Upload candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: NetworkSwitch1291-Rust-1.1.3-candidate
+          path: build-source/dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: failed-build-evidence
+          path: |
+            build-source/Cargo.lock
+            build-source/dist/BUILD_RESULT.txt
+          if-no-files-found: warn
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    permissions:
+      actions: read
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: Publish verified release candidate only
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name NetworkSwitch1291-Rust-1.1.3-candidate --dir candidate
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          $exe = 'candidate/NetworkSwitch1291_1.1.3_Rust_x64.exe'
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = ((Get-Content candidate/SHA256SUMS.txt -Raw).Trim() -split '\s+')[0]
+          if ($hash -ne $expected) { throw 'Executable hash mismatch' }
+          foreach ($file in @('Cargo.lock','SHA256SUMS.txt','NetworkSwitch1291_Built_Source.zip','BUILD_METADATA.txt','BUILD_RESULT.txt')) {
+            if (-not (Test-Path "candidate/$file")) { throw "Missing evidence: $file" }
+          }
+          $notes = "Native Segoe UI text and GDI panels at layout DPI; clean focus borders; removed automatic theme hours caption; primary work area fit. Both themes and information page preserved. Idle optimization retained; network, config and shell source unchanged. Windows CI check/test/build and PE verification completed. Unsigned prerelease; actual screenshots, theme rendering, DPI, CPU/RAM, latency and authorized network acceptance remain unverified. Public source; no explicit open-source license selected. Build: https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          gh release create v1.1.3-rc.1 --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title 'Network Switch 1291 - Rust 1.1.3 RC1' --notes $notes --prerelease $exe candidate/NetworkSwitch1291_Built_Source.zip candidate/Cargo.lock candidate/SHA256SUMS.txt candidate/BUILD_METADATA.txt candidate/BUILD_RESULT.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Publish failed' }
