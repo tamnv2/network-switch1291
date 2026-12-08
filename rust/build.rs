@@ -6,6 +6,7 @@ fn main() {
         r.set("ProductName", "Network Switch 1291");
         r.set("FileDescription", "Network Switch 1291");
         r.set_manifest(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo></assembly>"#);
-        r.compile().expect("Windows icon/resource compilation failed");
+        r.compile()
+            .expect("Windows icon/resource compilation failed");
     }
 }
