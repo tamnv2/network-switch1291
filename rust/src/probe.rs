@@ -82,21 +82,37 @@ extern "system" {
 }
 #[link(name="kernel32")]
 extern "system" { fn GlobalFree(h: *mut std::ffi::c_void) -> *mut std::ffi::c_void; }
+fn policy_denied(reason: impl Into<String>) -> Failure {
+    Failure::new("POLICY", reason, false)
+}
+// A pointer may be allocated for an empty string. Do not log the URL or proxy address.
+unsafe fn nonempty_wide(p: *const u16) -> bool { !p.is_null() && *p != 0 }
+fn ie_policy(ok: bool, auto_detect: bool, pac: bool, proxy: bool) -> Result<(), Failure> {
+    if !ok { return Err(policy_denied("IE_CONFIG_UNVERIFIED")); }
+    if pac { return Err(policy_denied("IE_PAC_CONFIGURED")); }
+    if proxy { return Err(policy_denied("IE_PROXY_CONFIGURED")); }
+    if auto_detect { return Err(policy_denied("IE_AUTO_DETECT_UNRESOLVED")); }
+    Ok(())
+}
+fn winhttp_policy(ok: bool, access: u32, proxy: bool) -> Result<(), Failure> {
+    if !ok { return Err(policy_denied("WINHTTP_CONFIG_UNVERIFIED")); }
+    if access != 1 || proxy { return Err(policy_denied("WINHTTP_PROXY_CONFIGURED")); }
+    Ok(())
+}
 pub fn policy(chrome: bool) -> Result<(), Failure> {
-    let deny = || Failure::new("POLICY", "system/managed proxy or PAC configured or not verifiable", false);
     unsafe {
         let mut ie: IeProxy = std::mem::zeroed();
         let ok = WinHttpGetIEProxyConfigForCurrentUser(&mut ie) != 0;
-        let configured = ie.auto_detect != 0 || !ie.auto_url.is_null() || !ie.proxy.is_null();
+        let result = ie_policy(ok, ie.auto_detect != 0, nonempty_wide(ie.auto_url), nonempty_wide(ie.proxy));
         for p in [ie.auto_url, ie.proxy, ie.bypass] { if !p.is_null() { GlobalFree(p.cast()); } }
-        if !ok || configured { return Err(deny()); }
+        result?;
         let mut sys: DefaultProxy = std::mem::zeroed();
         let ok = WinHttpGetDefaultProxyConfiguration(&mut sys) != 0;
-        let configured = sys.access != 1 || !sys.proxy.is_null();
+        let result = winhttp_policy(ok, sys.access, nonempty_wide(sys.proxy));
         for p in [sys.proxy, sys.bypass] { if !p.is_null() { GlobalFree(p.cast()); } }
-        if !ok || configured { return Err(deny()); }
+        result?;
     }
-    if ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())) { return Err(deny()); }
+    if ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())) { return Err(policy_denied("INHERITED_PROXY_ENV")); }
     if chrome {
         use winreg::{RegKey, enums::{HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY}};
         for hive in [HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE] {
@@ -105,14 +121,14 @@ pub fn policy(chrome: bool) -> Result<(), Failure> {
                     Ok(key) => {
                         for name in ["ProxyMode","ProxyServer","ProxyPacUrl","ProxyBypassList","ProxySettings"] {
                             match key.get_raw_value(name) {
-                                Ok(_) => return Err(deny()),
+                                Ok(_) => return Err(policy_denied(format!("CHROME_MANAGED_{name}"))),
                                 Err(e) if e.kind() == io::ErrorKind::NotFound => {},
-                                Err(_) => return Err(deny()),
+                                Err(_) => return Err(policy_denied("CHROME_POLICY_UNVERIFIED")),
                             }
                         }
                     },
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {},
-                    Err(_) => return Err(deny()),
+                    Err(_) => return Err(policy_denied("CHROME_POLICY_UNVERIFIED")),
                 }
             }
         }
@@ -169,7 +185,9 @@ pub fn proxy_failure(e: io::Error) -> Failure {
     let phase = if e.to_string() == "proxy listener stopped" { "LISTENER" } else { "ADAPTER" };
     Failure::new(phase, e.to_string(), false)
 }
-pub fn launch_allowed(code: u16) -> bool { (200..300).contains(&code) }
+// A normal HTTPS redirect is a transport response, not a business success.
+ // No redirect is followed and all subsequent requests still undergo policy checks.
+pub fn launch_allowed(code: u16) -> bool { (200..300).contains(&code) || matches!(code, 301 | 302 | 303 | 307 | 308) }
 async fn once(p: &Proxy, u: &reqwest::Url, log: &Logger, label: &str, attempt: usize) -> Result<u16, Failure> {
     let started = Instant::now();
     p.validate().map_err(proxy_failure)?;
@@ -202,6 +220,24 @@ pub async fn run(p: Arc<Proxy>, raw: String, log: Logger, label: String, chrome:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn policy_reported_case_pac_and_auto_detect() {
+        assert_eq!(ie_policy(true,true,true,false).unwrap_err().detail,"IE_PAC_CONFIGURED");
+        assert_eq!(ie_policy(true,true,false,false).unwrap_err().detail,"IE_AUTO_DETECT_UNRESOLVED");
+        assert!(winhttp_policy(true,1,false).is_ok());
+    }
+    #[test] fn policy_preserves_system_settings_and_fail_closed() {
+        assert!(ie_policy(true,false,false,false).is_ok());
+        assert_eq!(ie_policy(false,false,false,false).unwrap_err().detail,"IE_CONFIG_UNVERIFIED");
+        assert_eq!(ie_policy(true,false,false,true).unwrap_err().detail,"IE_PROXY_CONFIGURED");
+        assert_eq!(winhttp_policy(false,1,false).unwrap_err().detail,"WINHTTP_CONFIG_UNVERIFIED");
+        assert_eq!(winhttp_policy(true,3,true).unwrap_err().detail,"WINHTTP_PROXY_CONFIGURED");
+        let empty = [0u16]; let text = [65u16,0];
+        unsafe {
+            assert!(!nonempty_wide(std::ptr::null()));
+            assert!(!nonempty_wide(empty.as_ptr()));
+            assert!(nonempty_wide(text.as_ptr()));
+        }
+    }
     #[test] fn config() {
         assert!(validate_url("https://example.com/health").is_ok());
         for bad in ["http://example.com", "https://user:pw@example.com/", "https://example.com/?token=x", "https://example.com:444/", "https://example.com/#x"] {
@@ -215,7 +251,8 @@ mod tests {
         assert!(connect_status("HTTP/1.1 502 Bad Gateway\r\nx-ns-connect-phase: UPSTREAM_TIMEOUT\r\n\r\n").unwrap_err().retry);
         assert_eq!(status("HTTP/1.1 403 Forbidden\r\n\r\n","HTTP").unwrap(),403);
         assert!(launch_allowed(204));
-        for code in [301,401,403,407,500,503] { assert!(!launch_allowed(code)); }
+        for code in [301,302,303,307,308] { assert!(launch_allowed(code)); }
+        for code in [305,401,403,407,500,503] { assert!(!launch_allowed(code)); }
     }
     #[tokio::test] async fn header_reader_preserves_tunnel() {
         let mut data = &b"HTTP/1.1 200 OK\r\n\r\nTLS"[..];

@@ -1,0 +1,39 @@
+name: Rust v1.1.6 validation (no release)
+on:
+  push:
+    branches: ["dev/v1.1.6-policy-compat"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: network-switch-v116-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Regression tests
+        run: cargo test --target x86_64-pc-windows-msvc --all-targets
+      - name: Build portable Windows x64 candidate
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Candidate SHA256 and source provenance
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force candidate | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/network-switch1291.exe candidate/NetworkSwitch1291.exe
+          $h = (Get-FileHash candidate/NetworkSwitch1291.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "EXE_SHA256=$h"
+          "$h  NetworkSwitch1291.exe" | Set-Content -Encoding ascii candidate/SHA256SUMS.txt
+          "${{ github.sha }}" | Set-Content -Encoding ascii candidate/COMMIT.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetworkSwitch1291-v1.1.6-Windows-x64-candidate
+          path: rust/candidate/
+          if-no-files-found: error

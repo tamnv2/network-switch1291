@@ -465,6 +465,11 @@ impl State {
             return;
         }
         if !a.wifi { self.spawn_app(a, None); return; }
+        if let Err(e) = probe::policy(a.chrome) {
+            self.log.log(&format!("[{}] SELFTEST phase={} error={}; forced Wi-Fi not available",name(&a.path),e.phase,e.detail));
+            self.offer_windows_launch(a, &format!("POLICY: {}",e.detail));
+            return;
+        }
         if a.chrome {
             if !matches!(chrome_running(),Ok(false)) {
                 msg("Chrome vẫn đang chạy hoặc không xác minh được trạng thái. Hãy thoát Chrome rồi mở lại.",0x30);
@@ -473,11 +478,6 @@ impl State {
         } else if !ask("Hãy đóng HẲN mọi phiên ứng dụng đang chạy, kể cả tiến trình chạy nền. Chỉ lưu lượng hỗ trợ Proxy mới sử dụng Wi-Fi. Tiếp tục?") { return; }
         let raw = a.selftest_url.clone().unwrap_or_else(|| probe::DEFAULT_URL.into());
         if let Err(e) = probe::validate_url(&raw) {
-            self.log.log(&format!("[{}] SELFTEST phase={} error={}",name(&a.path),e.phase,e.detail));
-            msg(&format!("SELFTEST {}: {}",e.phase,e.detail),0x10);
-            return;
-        }
-        if let Err(e) = probe::policy(a.chrome) {
             self.log.log(&format!("[{}] SELFTEST phase={} error={}",name(&a.path),e.phase,e.detail));
             msg(&format!("SELFTEST {}: {}",e.phase,e.detail),0x10);
             return;
@@ -508,6 +508,21 @@ impl State {
             }
         });
     }
+    // Explicit one-time standard Windows launch; never changes the saved preference,
+    // never forces Wi-Fi or overrides PAC. Default button is No.
+    fn offer_windows_launch(&mut self, mut a: App, reason: &str) {
+        let label = name(&a.path).to_owned();
+        let k = key(&a.path);
+        let question = format!("Không thể ép Wi-Fi theo cấu hình hiện tại.\r\n{reason}\r\n\r\nMở ứng dụng bằng mạng mặc định Windows (giữ nguyên Proxy/PAC), chỉ lần này?\r\nKhông đảm bảo sử dụng Wi-Fi. Không thay đổi cấu hình đã lưu.");
+        if msg(&question, 0x124) != 6 {
+            self.log.log(&format!("[{label}] standard Windows launch declined"));
+            return;
+        }
+        if self.sessions.get_mut(&k).is_some_and(|s| s.pending || s.alive()) { return; }
+        a.wifi = false;
+        self.log.log(&format!("[{label}] explicit standard Windows launch; saved preference unchanged; no proxy override"));
+        self.spawn_app(a,None);
+    }
     fn probe_done(&mut self) {
         let mut updated = false;
         while let Ok(done) = self.probe_rx.try_recv() {
@@ -520,7 +535,7 @@ impl State {
             let allowed = match done.result {
                 Ok(code) => {
                     s.probe_status = format!("Proxy HTTPS OK · HTTP {code} · nghiệp vụ chưa kiểm thử");
-                    // A target rejection or redirect is not permission to start a different request.
+                    // Redirect is a transport response only; denied targets stay blocked.
                     probe::launch_allowed(code)
                 }
                 Err(e) => {
@@ -535,7 +550,7 @@ impl State {
                 if let Some(p) = p { self.spawn_app(a,Some(p)); }
             } else {
                 self.status();
-                msg(&format!("{detail}\r\nKhông khởi chạy ứng dụng. Xem nhật ký."),0x10);
+                self.offer_windows_launch(a, &detail);
             }
         }
         if updated { self.status(); }
@@ -553,8 +568,8 @@ impl State {
             if let Err(e) = check {
                 self.log.log(&format!("[{label}] launch BLOCKED pre-spawn check: {e}"));
                 if let Some(s)=self.sessions.get_mut(&k){s.probe_status=format!("Không mở EXE: {e}");}
-                msg(&format!("Không mở EXE: {e}"),0x10);
                 self.status();
+                self.offer_windows_launch(a, &e);
                 return;
             }
             let url = p.url();
@@ -574,6 +589,10 @@ impl State {
             Ok(child) => {
                 self.log.log(&format!("[{label}] launch PID={} mode_wifi={} chrome={} proxy_env={} chrome_flags={} elapsed_ms={}",child.id(),a.wifi,a.chrome,a.wifi,a.wifi&&a.chrome,start.elapsed().as_millis()));
                 let s = self.sessions.entry(k).or_default();
+                if proxy.is_none() {
+                    s.manual = false;
+                    s.probe_status = "Đang chạy bằng mạng mặc định Windows; không ép Wi-Fi".into();
+                }
                 s.proxy = proxy;
                 s.child = Some(child);
                 s.child_log = Some((self.log.clone(),label));
@@ -596,7 +615,7 @@ impl State {
         }
         if let Err(e)=probe::policy(self.cfg.apps[i].chrome) {
             self.log.log(&format!("[{}] manual proxy BLOCKED {}",name(&self.cfg.apps[i].path),e.detail));
-            msg(&e.detail,0x10);return;
+            msg(&format!("Không mở Proxy Wi-Fi: {}.\r\nGiữ nguyên Proxy/PAC Windows. Chọn mạng mặc định để mở ứng dụng.",e.detail),0x30);return;
         }
         match self.ensure_proxy(i) {
             Ok(p) => {

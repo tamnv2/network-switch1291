@@ -436,8 +436,8 @@ where
 {
     d.stats.requests.fetch_add(1, Relaxed);
     // Re-evaluate known system proxy/PAC configuration on each new request, not by polling.
-    if crate::probe::policy(false).is_err() {
-        d.log.log(&format!("[{}] request blocked by proxy policy",d.label));
+    if let Err(e) = crate::probe::policy(false) {
+        d.log.log(&format!("[{}] request blocked by proxy policy: {}",d.label,e.detail));
         return Ok(response(StatusCode::FORBIDDEN,"Proxy policy not verified"));
     }
     let active = Active::new(d.stats.clone());
