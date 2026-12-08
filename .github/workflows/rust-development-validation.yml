@@ -1,0 +1,46 @@
+name: Rust development validation (no release)
+on:
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-development-validation.yml'
+  push:
+    branches: ['dev/v1.1.4-diagnostics']
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-development-validation.yml'
+permissions:
+  contents: read
+jobs:
+  windows-build-test:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: rust
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Restore verified baseline dependency lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.1.3-rc.1 --repo $env:GITHUB_REPOSITORY --pattern Cargo.lock --dir .
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path Cargo.lock)) { throw 'Baseline lock missing' }
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed' }
+          rustup default 1.100.1
+          if ($LASTEXITCODE -ne 0) { throw 'Toolchain selection failed' }
+      - name: Compile
+        run: cargo check --locked --all-targets
+      - name: Unit tests
+        run: cargo test --locked --all-targets
+      - name: Windows x64 build
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Formatting gate
+        run: cargo fmt --all -- --check
+      - name: Clippy gate
+        if: always()
+        run: cargo clippy --locked --all-targets -- -D warnings
