@@ -16,6 +16,8 @@ pub struct App {
     pub port: u16,
     #[serde(default, skip_serializing_if = "is_false")]
     pub shared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selftest_url: Option<String>,
 }
 fn is_false(v: &bool) -> bool {
     !*v
@@ -318,5 +320,20 @@ mod shared_tests {
         r.prune();
         let d = r.acquire(1, || Ok::<_, ()>(Arc::new(30))).unwrap();
         assert_eq!(*d, 30);
+    }
+}
+
+#[cfg(test)]
+mod selftest_config_tests {
+    use super::*;
+    #[test]
+    fn url_is_optional_and_round_trips() {
+        let mut a: App = serde_json::from_str(r#"{"path":"app.exe","wifi":true,"port":12345,"shared":true}"#).unwrap();
+        assert!(a.selftest_url.is_none());
+        assert_eq!(a.mode(), ProxyMode::Shared);
+        a.selftest_url = Some("https://example.com/health".into());
+        let b: App = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(b.selftest_url, a.selftest_url);
+        assert_eq!(b.port, 12345);
     }
 }
