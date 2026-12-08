@@ -67,7 +67,7 @@ fn parse_proxy(raw:&str)->io::Result<Route>{
     while let Some(mut token)=tokens.next(){
         if token.eq_ignore_ascii_case("PROXY"){
             token=tokens.next().ok_or_else(||policy_err("CLOUD_ROUTE_PROXY_FORMAT"))?;
-        }else if token.eq_ignore_ascii_case("DIRECT"){
+        }else if ["DIRECT","SOCKS","SOCKS4","SOCKS5","HTTPS","HTTP","QUIC"].iter().any(|p|token.eq_ignore_ascii_case(p)){
             return Err(policy_err("CLOUD_ROUTE_PROXY_FORMAT"));
         }
         if let Some((scheme,value))=token.split_once('='){
@@ -133,13 +133,13 @@ fn resolve()->io::Result<Route>{
         let pac=!string(ie.pac).trim().is_empty();
         let auto=ie.auto_detect!=0;
         let selected=if pac||auto{
-            // Use the current user's configured PAC, or Windows discovery when
-            // only auto-detect is configured. Failure is not permission to go direct.
+            // Use the configured Windows PAC/discovery combination in one call.
+            // Windows applies its own discovery order; failure is not permission to go direct.
             // No credentials are automatically supplied to download a PAC script.
             static SESSION:OnceLock<usize>=OnceLock::new();
             let session=*SESSION.get_or_init(||WinHttpOpen(wide("Network Switch 1291 PAC resolver").as_ptr(),1,std::ptr::null(),std::ptr::null(),0));
             if session==0{return Err(policy_err("CLOUD_ROUTE_WINHTTP_SESSION_FAILED"));}
-            let mut opts=Auto{flags:if pac{2}else{1},detect_flags:if pac{0}else{3},url:if pac{ie.pac}else{std::ptr::null()},reserved:std::ptr::null_mut(),reserved_dword:0,auto_logon:0};
+            let mut opts=Auto{flags:(if pac{2}else{0})|(if auto{1}else{0}),detect_flags:if auto{3}else{0},url:if pac{ie.pac}else{std::ptr::null()},reserved:std::ptr::null_mut(),reserved_dword:0,auto_logon:0};
             let mut info:Info=std::mem::zeroed();
             if WinHttpGetProxyForUrl(session,wide(URL).as_ptr(),&mut opts,&mut info)==0{
                 let code=io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -189,7 +189,7 @@ mod tests{
         assert_eq!(parse_proxy("proxy.example:8080").unwrap(),expected);
         assert_eq!(parse_proxy("http=other.example:80;https=http://proxy.example:8080").unwrap(),expected);
         assert_eq!(parse_proxy("proxy.example:8080;DIRECT").unwrap(),expected);
-        for bad in ["https://proxy.example:443","socks5://proxy.example:1080","localhost:3128","127.0.0.1:8080","user:pass@proxy.example:80","DIRECT","http=only-http.example:80"]{
+        for bad in ["https://proxy.example:443","socks5://proxy.example:1080","localhost:3128","127.0.0.1:8080","user:pass@proxy.example:80","DIRECT","SOCKS proxy.example:1080","HTTPS proxy.example:443","http=only-http.example:80"]{
             assert!(parse_proxy(bad).is_err(),"{bad}");
         }
     }
