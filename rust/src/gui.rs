@@ -509,9 +509,11 @@ impl State {
         });
     }
     fn probe_done(&mut self) {
+        let mut updated = false;
         while let Ok(done) = self.probe_rx.try_recv() {
             let Some(s) = self.sessions.get_mut(&done.key) else { continue; };
             if !s.pending { continue; }
+            updated = true;
             s.pending = false;
             let Some(a) = self.cfg.apps.iter().find(|a| key(&a.path)==done.key).cloned() else { continue; };
             let p = s.proxy.clone();
@@ -536,7 +538,7 @@ impl State {
                 msg(&format!("{detail}\r\nKhông khởi chạy ứng dụng. Xem nhật ký."),0x10);
             }
         }
-        self.status();
+        if updated { self.status(); }
     }
     fn spawn_app(&mut self, a: App, proxy: Option<Arc<Proxy>>) {
         let k = key(&a.path);
@@ -1594,6 +1596,9 @@ unsafe extern "system" fn wnd(window: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             0x113 => {
                 if w == LEASE_TIMER {
+                    // Recover a queued completion if the Win32 message arrived inside a modal dialog.
+                    // Reuse the existing lease timer; no extra polling timer.
+                    if s.sessions.values().any(|session| session.pending) { s.probe_done(); }
                     s.reap();
                 }
                 if w == STATUS_TIMER && IsWindowVisible(window) != 0 {
@@ -2165,5 +2170,19 @@ pub fn run() {
                 DeleteObject(f);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod launch_regression {
+    use super::*;
+    #[test]
+    fn pending_session_blocks_changes_until_probe_completes() {
+        let mut s=Session::default();
+        assert!(!s.busy());
+        s.pending=true;
+        assert!(s.busy());
+        s.pending=false;
+        assert!(!s.busy());
     }
 }
