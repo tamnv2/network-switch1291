@@ -5,6 +5,10 @@ mod model;
 #[cfg(windows)]
 mod net;
 #[cfg(windows)]
+mod probe;
+#[cfg(windows)]
+mod policy;
+#[cfg(windows)]
 mod shell;
 #[cfg(windows)]
 fn main() {

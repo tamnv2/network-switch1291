@@ -416,6 +416,15 @@ where
 {
     d.stats.requests.fetch_add(1, Relaxed);
     let active = Active::new(d.stats.clone());
+    // Policy is evaluated for each actual destination, even on a pooled HTTP connection.
+    let is_connect=r.method()==Method::CONNECT;
+    if destination(r.uri(),is_connect).is_ok() && (is_connect || r.uri().scheme_str()==Some("http")) {
+        let url=if is_connect {format!("https://{}/",r.uri().authority().unwrap())}else{r.uri().to_string()};
+        if let Err(e)=crate::policy::check(url).await{
+            d.log.log(&format!("[{}] POLICY {} ; no direct fallback",d.label,e));
+            return Ok(Response::builder().status(StatusCode::FORBIDDEN).header("x-ns-connect-phase","POLICY").body(Body::from("Windows proxy policy requires a different path or could not be verified")).unwrap());
+        }
+    }
     if r.method() == Method::CONNECT {
         if destination(r.uri(), true).is_err() {
             d.stats.attempts.fetch_add(1, Relaxed);
@@ -428,11 +437,14 @@ where
         }
         let mut up = match d.connect(r.uri().clone(), true).await {
             Ok(v) => v,
-            Err(_) => {
-                return Ok(response(
-                    StatusCode::BAD_GATEWAY,
-                    "Wi-Fi proxy upstream failed",
-                ))
+            Err(e) => {
+                let detail=error_kind(&e);
+                let phase=if e.kind()==io::ErrorKind::TimedOut{"UPSTREAM_TIMEOUT"}
+                    else if detail.contains("DNS"){"DNS"}
+                    else if detail.contains("adapter") || detail.contains("interface"){"ADAPTER"}
+                    else if detail.contains("allowed public"){"POLICY"}
+                    else{"TCP"};
+                return Ok(Response::builder().status(StatusCode::BAD_GATEWAY).header("x-ns-connect-phase",phase).body(Body::from("Wi-Fi proxy upstream failed")).unwrap());
             }
         };
         tokio::spawn(async move {
@@ -483,6 +495,7 @@ impl Proxy {
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
+    pub fn is_open(&self)->bool { !*self.stop.borrow() && self.stop.receiver_count()>0 }
     pub fn close(&self) {
         let _ = self.stop.send(true);
     }
@@ -545,18 +558,6 @@ fn start_impl(
     };
     rt.spawn(async move{let listener=match TcpListener::from_std(listener){Ok(v)=>v,Err(_)=>return};let dc=dial.clone();let connector=tower::service_fn(move|uri:Uri|{let dc=dc.clone();Box::pin(async move{dc.connect(uri,false).await})});let client=Client::builder().pool_max_idle_per_host(if shared{0}else{8}).pool_idle_timeout(Duration::from_secs(45)).build::<_,Body>(connector);loop{tokio::select!{_ = closed(rx.clone())=>break,res=listener.accept()=>{let (s,_)=match res{Ok(v)=>v,Err(_)=>break};let d=dial.clone();let c=client.clone();let stop=rx.clone();tokio::spawn(async move{let st=stop.clone();let svc=service_fn(move|r|handle(r,d.clone(),c.clone(),st.clone()));let mut http=Http::new();http.http1_only(true).http1_header_read_timeout(Duration::from_secs(10));tokio::select!{_ = closed(stop)=>{},_=http.serve_connection(s,svc).with_upgrades()=>{}}});}}}});
     Ok(p)
-}
-pub fn probe(p: &Proxy) -> Result<u16, reqwest::Error> {
-    let client = reqwest::blocking::Client::builder()
-        .proxy(reqwest::Proxy::all(p.url())?)
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    Ok(client
-        .get("https://www.microsoft.com/")
-        .send()?
-        .status()
-        .as_u16())
 }
 #[cfg(test)]
 mod tests {
