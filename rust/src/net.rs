@@ -546,17 +546,59 @@ fn start_impl(
     rt.spawn(async move{let listener=match TcpListener::from_std(listener){Ok(v)=>v,Err(_)=>return};let dc=dial.clone();let connector=tower::service_fn(move|uri:Uri|{let dc=dc.clone();Box::pin(async move{dc.connect(uri,false).await})});let client=Client::builder().pool_max_idle_per_host(if shared{0}else{8}).pool_idle_timeout(Duration::from_secs(45)).build::<_,Body>(connector);loop{tokio::select!{_ = closed(rx.clone())=>break,res=listener.accept()=>{let (s,_)=match res{Ok(v)=>v,Err(_)=>break};let d=dial.clone();let c=client.clone();let stop=rx.clone();tokio::spawn(async move{let st=stop.clone();let svc=service_fn(move|r|handle(r,d.clone(),c.clone(),st.clone()));let mut http=Http::new();http.http1_only(true).http1_header_read_timeout(Duration::from_secs(10));tokio::select!{_ = closed(stop)=>{},_=http.serve_connection(s,svc).with_upgrades()=>{}}});}}}});
     Ok(p)
 }
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const PROBE_ATTEMPTS: usize = 2;
+// Retry only a timeout. Do not retry certificate errors, rejected CONNECT,
+// HTTP responses or configuration errors. Preserve the v1.1.4 request and TLS client.
+fn retry_timeout<T,E>(mut attempt: impl FnMut(usize)->Result<T,E>, is_timeout:impl Fn(&E)->bool)->Result<T,E> {
+    for number in 1..=PROBE_ATTEMPTS {
+        match attempt(number){
+            Err(e) if number<PROBE_ATTEMPTS && is_timeout(&e)=>continue,
+            result=>return result,
+        }
+    }
+    unreachable!()
+}
 pub fn probe(p: &Proxy) -> Result<u16, reqwest::Error> {
     let client = reqwest::blocking::Client::builder()
         .proxy(reqwest::Proxy::all(p.url())?)
-        .timeout(Duration::from_secs(8))
+        .timeout(PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    Ok(client
-        .get("https://www.microsoft.com/")
-        .send()?
-        .status()
-        .as_u16())
+    retry_timeout(|number|{
+        let started=std::time::Instant::now();
+        let result=client.get("https://www.microsoft.com/").send().map(|r|r.status().as_u16());
+        match &result{
+            Ok(code)=>p.log.log(&format!("[{}] SELFTEST attempt={} HTTP={} elapsed_ms={}",p.label,number,code,started.elapsed().as_millis())),
+            Err(e)=>p.log.log(&format!("[{}] SELFTEST attempt={} timeout={} connect={} elapsed_ms={} error={}",p.label,number,e.is_timeout(),e.is_connect(),started.elapsed().as_millis(),e)),
+        }
+        result
+    },reqwest::Error::is_timeout)
+}
+#[cfg(test)]
+mod probe_timeout_tests {
+    use super::*;
+    #[test]fn timeout_budget(){assert_eq!(PROBE_TIMEOUT.as_secs(),15);assert_eq!(PROBE_ATTEMPTS,2);}
+    #[test]fn timeout_then_success(){
+        let mut calls=0;
+        let result=retry_timeout(|_|{calls+=1;if calls==1{Err(true)}else{Ok(403)}},|e|*e);
+        assert_eq!(result,Ok(403));assert_eq!(calls,2);
+    }
+    #[test]fn no_retry_on_non_timeout_or_http(){
+        let mut calls=0;
+        let r:Result<u16,bool>=retry_timeout(|_|{calls+=1;Err(false)},|e|*e);
+        assert_eq!(r,Err(false));assert_eq!(calls,1);
+        for status in [200,302,401,403,500]{
+            let mut calls=0;
+            let r:Result<u16,bool>=retry_timeout(|_|{calls+=1;Ok(status)},|e|*e);
+            assert_eq!(r,Ok(status));assert_eq!(calls,1);
+        }
+    }
+    #[test]fn two_timeouts_stop(){
+        let mut calls=0;
+        let r:Result<u16,bool>=retry_timeout(|_|{calls+=1;Err(true)},|e|*e);
+        assert_eq!(r,Err(true));assert_eq!(calls,2);
+    }
 }
 #[cfg(test)]
 mod tests {
