@@ -1,6 +1,6 @@
-use crate::{model::public_ip,cloud_route};
+use crate::{model::public_ip,universal_route::{self,Kind,Route}};
 use hyper::{
-    body::HttpBody, server::conn::Http, service::service_fn, Body, Client, Method, Request,
+    body::HttpBody, server::conn::Http, service::service_fn, Body, Method, Request,
     Response, StatusCode, Uri,
 };
 use socket2::{Domain, Protocol, Socket, Type};
@@ -239,7 +239,7 @@ fn dns_candidates(ips: impl IntoIterator<Item = SocketAddr>) -> io::Result<Vec<S
     Err(err("no allowed public IPv4 address"))
 }
 fn error_kind(e: &io::Error) -> String {
-    if e.to_string().starts_with("CLOUD_ROUTE_") || e.to_string().starts_with("UPSTREAM_PROXY_"){return e.to_string();}
+    if e.to_string().starts_with("CLOUD_ROUTE_") || e.to_string().starts_with("ROUTE_") || e.to_string().starts_with("UPSTREAM_PROXY_"){return e.to_string();}
     match e.kind() {
         io::ErrorKind::TimedOut => "timeout".into(),
         io::ErrorKind::ConnectionRefused => "connection refused".into(),
@@ -298,46 +298,65 @@ struct Dial {
     stats: Arc<Stats>,
     log: Logger,
 }
-impl Dial {
-    async fn connect(&self, uri: Uri, is_connect: bool) -> io::Result<TcpStream> {
-        self.stats.attempts.fetch_add(1, Relaxed);
-        let r = self.inner(uri, is_connect).await;
-        match &r {
-            Ok(s) => {
-                self.stats.ok.fetch_add(1, Relaxed);
-                self.log.log(&format!(
-                    "[{}] upstream TCP OK; local={:?}",
-                    self.label,
-                    s.local_addr().ok()
-                ));
-            }
-            Err(e) => {
-                self.stats.failed.fetch_add(1, Relaxed);
-                self.log.log(&format!(
-                    "[{}] upstream FAILED ({}); no fallback",
-                    self.label,
-                    error_kind(e)
-                ));
-            }
-        }
-        r
+trait Tunnel:AsyncRead+AsyncWrite+Unpin+Send{}
+impl<T:AsyncRead+AsyncWrite+Unpin+Send>Tunnel for T{}
+type Stream=Box<dyn Tunnel>;
+impl Dial{
+    async fn route(&self,uri:&Uri,is_connect:bool)->io::Result<Route>{
+        let (host,port)=destination(uri,is_connect)?;
+        let scheme=if is_connect{"https"}else{"http"};
+        let url=if is_connect{format!("https://{}:{port}/",uri.authority().unwrap().host())}else{uri.to_string()};
+        universal_route::for_request(url,scheme.into(),host).await
     }
-    async fn inner(&self, uri: Uri, is_connect: bool) -> io::Result<TcpStream> {
-        let (host, port) = destination(&uri, is_connect)?;
-        let name = self.adapter.clone();
-        if is_connect && cloud_route::matches(&host,port){
-            match cloud_route::resolve_for_connect().await?{
-                cloud_route::Route::Direct=>self.log.log(&format!("[{}] Cloud Run route=WINDOWS_DIRECT; selected Wi-Fi; no fallback",self.label)),
-                cloud_route::Route::HttpProxy{host:proxy_host,port:proxy_port}=>{
-                    self.log.log(&format!("[{}] Cloud Run route=WINDOWS_REQUIRED_HTTP_PROXY; selected Wi-Fi; no fallback",self.label));
-                    let mut upstream=timeout(Duration::from_secs(12),connect_policy_proxy(&name,&proxy_host,proxy_port)).await.map_err(|_|err("UPSTREAM_PROXY_TCP_TIMEOUT"))??;
-                    let authority=uri.authority().ok_or_else(||err("invalid destination"))?.as_str();
-                    timeout(Duration::from_secs(15),open_proxy_tunnel(&mut upstream,authority)).await.map_err(|_|err("UPSTREAM_PROXY_CONNECT_TIMEOUT"))??;
-                    self.log.log(&format!("[{}] Cloud Run upstream CONNECT 2xx; application TLS/business NOT_TESTED",self.label));
-                    return Ok(upstream);
+    async fn connect(&self,uri:Uri,is_connect:bool)->io::Result<Stream>{
+        self.stats.attempts.fetch_add(1,Relaxed);
+        let result=self.connect_inner(&uri,is_connect).await;
+        match &result{
+            Ok(_)=>{self.stats.ok.fetch_add(1,Relaxed);self.log.log(&format!("[{}] upstream transport OK; application TLS/business NOT_TESTED",self.label));}
+            Err(e)=>{self.stats.failed.fetch_add(1,Relaxed);self.log.log(&format!("[{}] upstream FAILED ({}); no fallback",self.label,error_kind(e)));}
+        }
+        result
+    }
+    async fn connect_inner(&self,uri:&Uri,is_connect:bool)->io::Result<Stream>{
+        let (host,port)=destination(uri,is_connect)?;
+        let route=self.route(uri,is_connect).await?;
+        self.open_route(uri,is_connect,host,port,route).await
+    }
+    async fn open_route(&self,uri:&Uri,is_connect:bool,host:String,port:u16,route:Route)->io::Result<Stream>{
+        match route{
+            Route::Direct=>{
+                self.log.log(&format!("[{}] route=WINDOWS_DIRECT; selected Wi-Fi",self.label));
+                Ok(Box::new(self.direct(host,port).await?))
+            }
+            Route::Proxy{kind,host:proxy_host,port:proxy_port}=>{
+                self.log.log(&format!("[{}] route=WINDOWS_REQUIRED_{kind:?}; selected Wi-Fi",self.label));
+                let stream=timeout(Duration::from_secs(12),connect_policy_proxy(&self.adapter,&proxy_host,proxy_port)).await.map_err(|_|err("UPSTREAM_PROXY_TCP_TIMEOUT"))??;
+                let mut stream:Stream=if kind==Kind::Https{
+                    let connector=native_tls::TlsConnector::new().map_err(|_|err("UPSTREAM_PROXY_TLS_INIT_FAILED"))?;
+                    let connector=tokio_native_tls::TlsConnector::from(connector);
+                    let tls=timeout(Duration::from_secs(15),connector.connect(&proxy_host,stream)).await.map_err(|_|err("UPSTREAM_PROXY_TLS_TIMEOUT"))?.map_err(|_|err("UPSTREAM_PROXY_TLS_VERIFY_FAILED"))?;
+                    Box::new(tls)
+                }else{Box::new(stream)};
+                match kind{
+                    Kind::Http|Kind::Https=>{
+                        if is_connect{
+                            let authority=uri.authority().ok_or_else(||err("invalid destination"))?.as_str();
+                            timeout(Duration::from_secs(15),open_proxy_tunnel(&mut stream,authority)).await.map_err(|_|err("UPSTREAM_PROXY_CONNECT_TIMEOUT"))??;
+                        }
+                    }
+                    Kind::Socks4|Kind::Socks4a|Kind::Socks5=>{
+                        // Preserve destination public-IP policy. No alternative DNS resolver.
+                        let ips=timeout(Duration::from_secs(12),tokio::net::lookup_host((host.as_str(),port))).await.map_err(|_|err("UPSTREAM_PROXY_DNS_TIMEOUT"))?.map_err(|_|err("DNS lookup failed"))?;
+                        let ip=*dns_candidates(ips)?[0].ip();
+                        timeout(Duration::from_secs(15),open_socks_tunnel(&mut stream,kind,&host,ip,port)).await.map_err(|_|err("UPSTREAM_PROXY_CONNECT_TIMEOUT"))??;
+                    }
                 }
+                Ok(stream)
             }
         }
+    }
+    async fn direct(&self,host:String,port:u16)->io::Result<TcpStream>{
+        let name=self.adapter.clone();
         let r = timeout(Duration::from_secs(12), async move {
             let a = wifi_by_name(&name)?;
             let ips = tokio::net::lookup_host((host.as_str(), port))
@@ -367,7 +386,6 @@ impl Dial {
         r.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timeout"))?
     }
 }
-
 // Only the explicit Windows-selected upstream may be a private corporate proxy.
 // Direct destinations continue to use dns_candidates/public_ip unchanged.
 async fn connect_policy_proxy(adapter:&str,host:&str,port:u16)->io::Result<TcpStream>{
@@ -421,6 +439,41 @@ async fn open_proxy_tunnel<S:AsyncRead+AsyncWrite+Unpin>(s:&mut S,authority:&str
         _=>Err(err(&format!("UPSTREAM_PROXY_CONNECT_HTTP_{code}"))),
     }
 }
+
+// SOCKS protocol negotiation. Only an explicitly Windows-selected upstream is used.
+// Authentication-required is fail-closed until dedicated credential handling is integrated.
+async fn open_socks_tunnel<S:AsyncRead+AsyncWrite+Unpin>(s:&mut S,kind:Kind,host:&str,ip:Ipv4Addr,port:u16)->io::Result<()>{
+    let mut req=Vec::with_capacity(272);
+    match kind{
+        Kind::Socks4|Kind::Socks4a=>{
+            req.extend_from_slice(&[4,1]);
+            req.extend_from_slice(&port.to_be_bytes());
+            req.extend_from_slice(&if kind==Kind::Socks4a{[0,0,0,1]}else{ip.octets()});
+            req.push(0);
+            if kind==Kind::Socks4a{
+                if host.is_empty()||host.len()>253||host.as_bytes().contains(&0){return Err(err("UPSTREAM_PROXY_SOCKS_HOST_INVALID"))}
+                req.extend_from_slice(host.as_bytes());req.push(0);
+            }
+            s.write_all(&req).await?;
+            let mut response=[0u8;8];s.read_exact(&mut response).await?;
+            if response[0]!=0||response[1]!=90{return Err(io::Error::new(io::ErrorKind::PermissionDenied,format!("UPSTREAM_PROXY_SOCKS4_REJECTED_{}",response[1])))}
+        }
+        Kind::Socks5=>{
+            s.write_all(&[5,1,0]).await?;
+            let mut method=[0u8;2];s.read_exact(&mut method).await?;
+            if method!=[5,0]{return Err(io::Error::new(io::ErrorKind::PermissionDenied,"UPSTREAM_PROXY_SOCKS_AUTH_REQUIRED_OR_UNSUPPORTED"))}
+            req.extend_from_slice(&[5,1,0,1]);req.extend_from_slice(&ip.octets());req.extend_from_slice(&port.to_be_bytes());
+            s.write_all(&req).await?;
+            let mut header=[0u8;4];s.read_exact(&mut header).await?;
+            if header[0]!=5||header[2]!=0||header[1]!=0{return Err(io::Error::new(io::ErrorKind::PermissionDenied,format!("UPSTREAM_PROXY_SOCKS5_REJECTED_{}",header[1])))}
+            let length=match header[3]{1=>4,4=>16,3=>s.read_u8().await? as usize,_=>return Err(err("UPSTREAM_PROXY_SOCKS_BAD_RESPONSE"))};
+            let mut tail=vec![0u8;length+2];s.read_exact(&mut tail).await?;
+        }
+        _=>return Err(err("UPSTREAM_PROXY_SOCKS_PROTOCOL_INVALID")),
+    }
+    Ok(())
+}
+
 const READY_PATH:&str="/__network_switch_1291_ready";
 const READY_HEADER:&str="x-network-switch-ready";
 fn local_ready_request(r:&Request<Body>)->bool{
@@ -480,15 +533,34 @@ async fn closed(mut r: watch::Receiver<bool>) {
         }
     }
 }
-async fn handle<C>(
+
+async fn forward_http(d:&Dial,mut r:Request<Body>,stop:watch::Receiver<bool>)->io::Result<Response<Body>>{
+    let uri=r.uri().clone();
+    let (host,port)=destination(&uri,false)?;
+    let route=d.route(&uri,false).await?;
+    let absolute=matches!(route,Route::Proxy{kind:Kind::Http|Kind::Https,..});
+    d.stats.attempts.fetch_add(1,Relaxed);
+    let stream=match d.open_route(&uri,false,host,port,route).await{
+        Ok(s)=>{d.stats.ok.fetch_add(1,Relaxed);s}
+        Err(e)=>{d.stats.failed.fetch_add(1,Relaxed);return Err(e)}
+    };
+    if !absolute{
+        *r.uri_mut()=uri.path_and_query().map(|p|p.as_str()).unwrap_or("/").parse().map_err(|_|err("invalid destination"))?;
+    }
+    let (mut sender,conn)=hyper::client::conn::handshake(stream).await.map_err(|_|err("UPSTREAM_PROXY_HTTP_HANDSHAKE_FAILED"))?;
+    tokio::spawn(async move{tokio::select!{_=closed(stop)=>{},_=conn=>{}}});
+    let resp=sender.send_request(r).await.map_err(|_|err("UPSTREAM_PROXY_HTTP_REQUEST_FAILED"))?;
+    if absolute&&resp.status()==StatusCode::PROXY_AUTHENTICATION_REQUIRED{
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied,"UPSTREAM_PROXY_AUTH_REQUIRED_HTTP_407"))
+    }
+    Ok(resp)
+}
+
+async fn handle(
     mut r: Request<Body>,
     d: Dial,
-    client: Client<C, Body>,
     stop: watch::Receiver<bool>,
-) -> Result<Response<Body>, std::convert::Infallible>
-where
-    C: hyper::client::connect::Connect + Clone + Send + Sync + 'static,
-{
+) -> Result<Response<Body>, std::convert::Infallible> {
     if local_ready_request(&r){
         return Ok(Response::builder().status(StatusCode::NO_CONTENT).header(READY_HEADER,"1").body(Body::empty()).unwrap());
     }
@@ -510,7 +582,7 @@ where
                 // Report a real policy refusal, not a synthetic successful tunnel.
                 let detail=error_kind(&e);
                 let status=if e.kind()==io::ErrorKind::PermissionDenied && !detail.contains("AUTH_REQUIRED"){StatusCode::FORBIDDEN}else{StatusCode::BAD_GATEWAY};
-                let body=if detail.starts_with("CLOUD_ROUTE_")||detail.starts_with("UPSTREAM_PROXY_"){detail.as_str()}else{"Wi-Fi proxy upstream failed"};
+                let body=if detail.starts_with("CLOUD_ROUTE_")||detail.starts_with("ROUTE_")||detail.starts_with("UPSTREAM_PROXY_"){detail.as_str()}else{"Wi-Fi proxy upstream failed"};
                 return Ok(response(status,body));
             }
         };
@@ -531,15 +603,14 @@ where
     if let Ok(v) = hyper::header::HeaderValue::from_str(&host) {
         r.headers_mut().insert(hyper::header::HOST, v);
     }
-    let result = timeout(Duration::from_secs(20), client.request(r)).await;
-    let mut resp = match result {
-        Ok(Ok(v)) => v,
-        _ => {
-            return Ok(response(
-                StatusCode::BAD_GATEWAY,
-                "Wi-Fi proxy upstream failed",
-            ))
+    let result = timeout(Duration::from_secs(60), forward_http(&d,r,stop.clone())).await;
+    let mut resp=match result{
+        Ok(Ok(v))=>v,
+        Ok(Err(e))=>{
+            d.log.log(&format!("[{}] HTTP forwarding FAILED ({})",d.label,error_kind(&e)));
+            return Ok(response(if e.kind()==io::ErrorKind::PermissionDenied{StatusCode::FORBIDDEN}else{StatusCode::BAD_GATEWAY},"Wi-Fi proxy upstream failed"))
         }
+        Err(_)=>return Ok(response(StatusCode::GATEWAY_TIMEOUT,"Wi-Fi proxy HTTP timeout")),
     };
     strip(resp.headers_mut());
     d.stats.responses.fetch_add(1, Relaxed);
@@ -603,7 +674,7 @@ fn start_impl(
     adapter: String,
     port: u16,
     log: Logger,
-    shared: bool,
+    _shared: bool,
 ) -> io::Result<Arc<Proxy>> {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let port = listener.local_addr()?.port();
@@ -623,7 +694,7 @@ fn start_impl(
         stats,
         log,
     };
-    rt.spawn(async move{let listener=match TcpListener::from_std(listener){Ok(v)=>v,Err(_)=>return};let dc=dial.clone();let connector=tower::service_fn(move|uri:Uri|{let dc=dc.clone();Box::pin(async move{dc.connect(uri,false).await})});let client=Client::builder().pool_max_idle_per_host(if shared{0}else{8}).pool_idle_timeout(Duration::from_secs(45)).build::<_,Body>(connector);loop{tokio::select!{_ = closed(rx.clone())=>break,res=listener.accept()=>{let (s,_)=match res{Ok(v)=>v,Err(_)=>break};let d=dial.clone();let c=client.clone();let stop=rx.clone();tokio::spawn(async move{let st=stop.clone();let svc=service_fn(move|r|handle(r,d.clone(),c.clone(),st.clone()));let mut http=Http::new();http.http1_only(true).http1_header_read_timeout(Duration::from_secs(10));tokio::select!{_ = closed(stop)=>{},_=http.serve_connection(s,svc).with_upgrades()=>{}}});}}}});
+    rt.spawn(async move{let listener=match TcpListener::from_std(listener){Ok(v)=>v,Err(_)=>return};loop{tokio::select!{_ = closed(rx.clone())=>break,res=listener.accept()=>{let (s,_)=match res{Ok(v)=>v,Err(_)=>break};let d=dial.clone();let stop=rx.clone();tokio::spawn(async move{let st=stop.clone();let svc=service_fn(move|r|handle(r,d.clone(),st.clone()));let mut http=Http::new();http.http1_only(true).http1_header_read_timeout(Duration::from_secs(10));tokio::select!{_ = closed(stop)=>{},_=http.serve_connection(s,svc).with_upgrades()=>{}}});}}}});
     Ok(p)
 }
 
@@ -659,12 +730,12 @@ mod cloud_compat_tests{
         let mock=tokio::spawn(async move{
             let h=read_head(&mut server).await.unwrap();
             let request=String::from_utf8(h).unwrap();
-            assert!(request.starts_with(&format!("CONNECT {}:443 HTTP/1.1\r\n",cloud_route::HOST)));
+            assert!(request.starts_with(&format!("CONNECT {}:443 HTTP/1.1\r\n","pfd1291-netprobe-78092201115.asia-southeast1.run.app")));
             assert!(!request.to_ascii_lowercase().contains("authorization"));
             server.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
             let mut b=[0;4];server.read_exact(&mut b).await.unwrap();server.write_all(&b).await.unwrap();
         });
-        open_proxy_tunnel(&mut c,&format!("{}:443",cloud_route::HOST)).await.unwrap();
+        open_proxy_tunnel(&mut c,&format!("{}:443","pfd1291-netprobe-78092201115.asia-southeast1.run.app")).await.unwrap();
         c.write_all(&[22,3,3,0]).await.unwrap();
         let mut b=[0;4];c.read_exact(&mut b).await.unwrap();assert_eq!(b,[22,3,3,0]);
         mock.await.unwrap();
@@ -677,9 +748,39 @@ mod cloud_compat_tests{
                 read_head(&mut server).await.unwrap();
                 server.write_all(format!("HTTP/1.1 {code} Rejected\r\n\r\n").as_bytes()).await.unwrap();
             });
-            let e=open_proxy_tunnel(&mut c,&format!("{}:443",cloud_route::HOST)).await.unwrap_err();
+            let e=open_proxy_tunnel(&mut c,&format!("{}:443","pfd1291-netprobe-78092201115.asia-southeast1.run.app")).await.unwrap_err();
             assert!(e.to_string().contains(&code.to_string()));
             mock.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn socks5_success_and_denial(){
+        for accepted in [true,false]{
+            let (mut c,mut server)=tokio::io::duplex(1024);
+            let mock=tokio::spawn(async move{
+                let mut greeting=[0u8;3];server.read_exact(&mut greeting).await.unwrap();assert_eq!(greeting,[5,1,0]);
+                server.write_all(&[5,0]).await.unwrap();
+                let mut req=[0u8;10];server.read_exact(&mut req).await.unwrap();assert_eq!(req,[5,1,0,1,8,8,8,8,1,187]);
+                server.write_all(&[5,if accepted{0}else{2},0,1,0,0,0,0,0,0]).await.unwrap();
+            });
+            let result=open_socks_tunnel(&mut c,Kind::Socks5,"service.example.com",Ipv4Addr::new(8,8,8,8),443).await;
+            assert_eq!(result.is_ok(),accepted);mock.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn socks4_and_4a(){
+        for kind in [Kind::Socks4,Kind::Socks4a]{
+            let (mut c,mut server)=tokio::io::duplex(1024);
+            let mock=tokio::spawn(async move{
+                let mut head=[0u8;9];server.read_exact(&mut head).await.unwrap();assert_eq!(&head[..4],&[4,1,1,187]);
+                if kind==Kind::Socks4a{
+                    assert_eq!(&head[4..8],&[0,0,0,1]);
+                    let mut h=Vec::new();loop{let b=server.read_u8().await.unwrap();if b==0{break}h.push(b);}
+                    assert_eq!(h,b"service.example.com");
+                }else{assert_eq!(&head[4..8],&[8,8,8,8]);}
+                server.write_all(&[0,90,0,0,0,0,0,0]).await.unwrap();
+            });
+            open_socks_tunnel(&mut c,kind,"service.example.com",Ipv4Addr::new(8,8,8,8),443).await.unwrap();mock.await.unwrap();
         }
     }
     #[test]fn local_probe_path_only(){

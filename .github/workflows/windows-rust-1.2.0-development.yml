@@ -1,0 +1,46 @@
+name: Rust v1.2.0 development validation (not a release)
+on:
+  push:
+    branches: ["dev/v1.2.0-universal-proxy"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: network-switch-v120-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Regression tests
+        run: cargo test --target x86_64-pc-windows-msvc --all-targets
+      - name: Build portable Windows x64 candidate
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Candidate SHA256 and source provenance
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force candidate | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/network-switch1291.exe candidate/NetworkSwitch1291.exe
+          $h = (Get-FileHash candidate/NetworkSwitch1291.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "EXE_SHA256=$h"
+          "$h  NetworkSwitch1291.exe" | Set-Content -Encoding ascii candidate/SHA256SUMS.txt
+          "${{ github.sha }}" | Set-Content -Encoding ascii candidate/COMMIT.txt
+          Copy-Item UNIVERSAL_PROXY_STATUS.md candidate/UNIVERSAL_PROXY_STATUS.md
+          Copy-Item Cargo.lock candidate/Cargo.lock
+          $b = [IO.File]::ReadAllBytes((Resolve-Path candidate/NetworkSwitch1291.exe))
+          if ($b.Length -lt 256 -or $b[0] -ne 77 -or $b[1] -ne 90) { throw 'Invalid executable' }
+          $pe = [BitConverter]::ToInt32($b,60)
+          if ([BitConverter]::ToUInt32($b,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($b,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($b,$pe+24) -ne 0x20b -or [BitConverter]::ToUInt16($b,$pe+24+68) -ne 2) { throw 'Not Windows x64 GUI PE' }
+          Write-Host 'PE AMD64 GUI verified.'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetworkSwitch1291-v1.2.0-Windows-x64-candidate
+          path: rust/candidate/
+          if-no-files-found: error
