@@ -1,0 +1,14 @@
+01  Mục đích và phạm vi sử dụng
+Network Switch 1291 là sáng kiến cá nhân hỗ trợ công việc, giúp lựa chọn đường truyền cho ứng dụng tương thích proxy khi máy tính kết nối đồng thời mạng dây nội bộ và Wi-Fi được công ty cấp phát. Giảm thao tác chuyển mạng thủ công, tiết kiệm thời gian và công sức.
+
+02  Phi thương mại và miễn phí
+Phần mềm được cung cấp miễn phí, không nhằm kinh doanh, không bán bản quyền, không thu phí kích hoạt hoặc sử dụng. Không yêu cầu mua bản quyền; không cung cấp dịch vụ thương mại hay tạo lợi ích tài chính từ người dùng.
+
+03  Quyền riêng tư và bảo mật
+Không có chức năng thu thập mật khẩu, token, dữ liệu nghiệp vụ hoặc gửi nhật ký/telemetry về tác giả. Cấu hình và nhật ký kỹ thuật lưu cục bộ; nhật ký có thể chứa tên ứng dụng, IP cục bộ, cổng và trạng thái kết nối. Không giải mã HTTPS.
+
+04  Minh bạch và nguyên tắc vận hành
+Mã nguồn công khai để kiểm tra tại github.com/tamnv2/network-switch1291. Không có chức năng theo dõi, điều khiển từ xa hoặc gửi dữ liệu cá nhân về tác giả. Proxy chuyển tiếp lưu lượng ứng dụng; bước kiểm tra kết nối gửi yêu cầu HTTPS đến Microsoft. Chỉ sử dụng khi IT cho phép; không thay đổi cấu hình mạng hệ thống.
+
+05  Trách nhiệm và liên hệ
+Đây là công cụ hỗ trợ cá nhân, không phải sản phẩm chính thức của công ty. Nếu phát hiện vấn đề về dữ liệu, bản quyền, bảo mật hoặc hệ thống, hãy dừng sử dụng và liên hệ tác giả tamnv2 để xác minh, xử lý; không gửi mật khẩu, token hoặc log chưa loại thông tin nội bộ.
