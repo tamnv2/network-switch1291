@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
-const VERSION: &str = "1.1.3";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CLASS: &str = "NetworkSwitch1291Window";
 const TRAY: u32 = 0x8001;
 const CHROME: u32 = 0x8002;

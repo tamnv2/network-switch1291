@@ -8,7 +8,7 @@ if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
 }
 $target = 'x86_64-pc-windows-msvc'
 $dist = Join-Path $PSScriptRoot 'dist'
-$exe = Join-Path $dist 'NetworkSwitch1291_1.1.3_Rust_x64.exe'
+$exe = Join-Path $dist 'NetworkSwitch1291_1.1.4_Rust_x64.exe'
 New-Item -ItemType Directory -Force $dist | Out-Null
 if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force }
 Start-Transcript -Path (Join-Path $dist 'BUILD_RESULT.txt') -Force | Out-Null

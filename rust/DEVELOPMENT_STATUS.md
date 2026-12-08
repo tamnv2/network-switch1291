@@ -9,3 +9,5 @@ Draft implementation:
 - Group statistics, manual leases until explicit removal/change, direct-process idle lease cleanup. Detached helper processes not guaranteed; manual lease required for such apps. Cleanup delays while any group traffic active. Existing foreground precheck is blocking and remains to be redesigned.
 - DNS and shared/config tests. First diagnostic-only commit: 9/9 tests and Windows x64 build passed, fmt/clippy failed. New changes not yet verified.
 Outstanding: async A/B test suite, approved Gateway URL and capability schema, sanitized JSON export, CPU/RAM and Windows GUI/interface acceptance, lint/regression. No candidate or production release from this checkpoint.
+
+Version 1.1.4 development build now includes artifact packaging and PE/SHA256 verification after CI gates. Not an official release. No network policy bypass and no field acceptance claimed.
