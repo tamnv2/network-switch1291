@@ -479,7 +479,7 @@ impl State {
             let detail=s.probe_status.clone();self.last_detail=None;
             if allowed {
                 if let Some(p)=p {self.spawn_app(a,Some(p));}
-            }else{self.status();msg(&format!("{detail}\r\nKhông đổi mạng hoặc bỏ qua chính sách. Xem nhật ký.",0x10);}
+            }else{self.status();msg(&format!("{detail}\r\nKhông đổi mạng hoặc bỏ qua chính sách. Xem nhật ký."),0x10);}
         }
         self.status();
     }
