@@ -253,6 +253,7 @@ impl State {
         }
         let detail=selected().and_then(|i|self.cfg.apps.get(i)).map(|a|{
    let mut s=a.path.clone();
+   if a.wifi { s+=if a.selftest_url.is_some(){"\r\nSELFTEST: URL tùy chỉnh"}else{"\r\nSELFTEST: URL mặc định"}; }
    if let Some(v)=self.sessions.get(&key(&a.path)){
     if !v.probe_status.is_empty(){s+=&format!("\r\n{}",v.probe_status);}
     if let Some(p)=&v.proxy{
@@ -476,6 +477,11 @@ impl State {
             msg(&format!("SELFTEST {}: {}",e.phase,e.detail),0x10);
             return;
         }
+        if let Err(e) = probe::policy(a.chrome) {
+            self.log.log(&format!("[{}] SELFTEST phase={} error={}",name(&a.path),e.phase,e.detail));
+            msg(&format!("SELFTEST {}: {}",e.phase,e.detail),0x10);
+            return;
+        }
         let p = match self.ensure_proxy(i) {
             Ok(v) => v,
             Err(e) => {
@@ -513,7 +519,7 @@ impl State {
                 Ok(code) => {
                     s.probe_status = format!("Proxy HTTPS OK · HTTP {code} · nghiệp vụ chưa kiểm thử");
                     // A target rejection or redirect is not permission to start a different request.
-                    (200..300).contains(&code)
+                    probe::launch_allowed(code)
                 }
                 Err(e) => {
                     s.probe_status = format!("SELFTEST {}: {}",e.phase,e.detail);
