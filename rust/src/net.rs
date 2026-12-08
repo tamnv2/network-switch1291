@@ -239,7 +239,10 @@ fn dns_candidates(ips: impl IntoIterator<Item = SocketAddr>) -> io::Result<Vec<S
 }
 fn error_kind(e: &io::Error) -> String {
     match e.kind() {
-        io::ErrorKind::TimedOut => "timeout".into(),
+        io::ErrorKind::TimedOut => {
+            let detail = e.to_string();
+            if matches!(detail.as_str(),"DNS timeout" | "TCP timeout" | "adapter timeout") { detail } else { "TCP timeout".into() }
+        },
         io::ErrorKind::ConnectionRefused => "connection refused".into(),
         _ => {
             let t = e.to_string();
@@ -328,17 +331,20 @@ impl Dial {
         let identity = self.identity;
         let log = self.log.clone();
         let label = self.label.clone();
-        let r = timeout(Duration::from_secs(12), async move {
+        let mut timeout_phase = "adapter timeout";
+        let r = timeout(Duration::from_secs(12), async {
             let started = std::time::Instant::now();
             let a = wifi_by_name(&name)?;
             if identity != Some((a.index, a.ip)) { return Err(err("adapter changed")); }
             log.log(&format!("[{label}] adapter OK elapsed_ms={}", started.elapsed().as_millis()));
+            timeout_phase = "DNS timeout";
             let dns_start = std::time::Instant::now();
             let ips = tokio::net::lookup_host((host.as_str(), port))
                 .await
                 .map_err(|_| err("DNS lookup failed"))?;
             let ips = dns_candidates(ips)?;
             log.log(&format!("[{label}] DNS OK elapsed_ms={}", dns_start.elapsed().as_millis()));
+            timeout_phase = "TCP timeout";
             let tcp_start = std::time::Instant::now();
             let t = tokio::task::spawn_blocking(move || {
                 let start = std::time::Instant::now();
@@ -361,7 +367,7 @@ impl Dial {
             TcpStream::from_std(t)
         })
         .await;
-        r.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timeout"))?
+        r.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, timeout_phase))?
     }
 }
 fn strip(h: &mut hyper::HeaderMap) {
@@ -446,7 +452,9 @@ where
                     "adapter unavailable" | "adapter changed" | "interface binding error" | "interface local IP mismatch" => "ADAPTER",
                     "DNS lookup failed" | "DNS returned no addresses" => "DNS",
                     "DNS returned loopback only" | "DNS returned no IPv4 addresses" | "no allowed public IPv4 address" | "port not supported" => "POLICY",
-                    "timeout" => "UPSTREAM_TIMEOUT",
+                    "DNS timeout" => "DNS_TIMEOUT",
+                    "TCP timeout" => "TCP_TIMEOUT",
+                    "adapter timeout" => "ADAPTER",
                     _ => "TCP",
                 };
                 let mut resp = response(StatusCode::BAD_GATEWAY, "Wi-Fi proxy upstream failed");
@@ -650,5 +658,22 @@ mod dns_diagnostic_tests {
             dns_candidates([addr("127.0.0.1:443"), addr("8.8.8.8:443")]).unwrap(),
             vec!["8.8.8.8:443".parse::<SocketAddrV4>().unwrap()]
         );
+    }
+}
+
+#[cfg(test)]
+mod listener_regression {
+    use super::*;
+    #[test]
+    fn shared_listener_is_reused_and_closed_state_is_detected() {
+        let rt=runtime().unwrap();
+        let log=Logger(Arc::new(Mutex::new(std::env::temp_dir().join("ns-v115-shared-test.log"))));
+        let mut r=crate::model::SharedRegistry::<u32,Proxy>::default();
+        let a=r.acquire(1,||start_shared(&rt,"none".into(),log.clone())).unwrap();
+        let b=r.acquire(1,||start_shared(&rt,"none".into(),log.clone())).unwrap();
+        assert!(Arc::ptr_eq(&a,&b));
+        assert_eq!(a.port,b.port);
+        a.close();
+        assert_eq!(b.validate().unwrap_err().to_string(),"proxy listener stopped");
     }
 }
