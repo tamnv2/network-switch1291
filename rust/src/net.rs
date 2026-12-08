@@ -85,7 +85,7 @@ pub fn adapters() -> Vec<Adapter> {
             if size == 0 || size > 4 * 1024 * 1024 {
                 return vec![];
             }
-            let mut buf = vec![0u64; (size as usize + 7) / 8];
+            let mut buf = vec![0u64; (size as usize).div_ceil(8)];
             let r = GetAdaptersAddresses(2, 0, 0, buf.as_mut_ptr().cast(), &mut size);
             if r == 111 {
                 continue;
@@ -577,7 +577,7 @@ mod tests {
         let e = a("Ethernet", 6, 1);
         let w = a("Wireless", 71, 2);
         let w2 = a("Wi-Fi", 71, 3);
-        assert!(wifi_from(&[e.clone()]).is_err());
+        assert!(wifi_from(std::slice::from_ref(&e)).is_err());
         assert_eq!(wifi_from(&[e.clone(), w.clone()]).unwrap().index, 2);
         assert_eq!(wifi_from(&[w.clone(), w2.clone()]).unwrap().index, 3);
         assert!(wifi_from(&[w, a("Other", 71, 4)]).is_err());

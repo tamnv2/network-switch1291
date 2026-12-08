@@ -92,7 +92,7 @@ impl ThemeMode {
         match self {
             Self::Light => false,
             Self::Dark => true,
-            Self::Auto => hour < 6 || hour >= 18,
+            Self::Auto => !(6..18).contains(&hour),
         }
     }
 }
@@ -162,7 +162,7 @@ pub fn chrome_path() -> Option<String> {
         "ProgramW6432",
     ]
     .into_iter()
-    .filter_map(|k| std::env::var_os(k))
+    .filter_map(std::env::var_os)
     .find_map(|p| {
         valid_exe(
             &PathBuf::from(p)

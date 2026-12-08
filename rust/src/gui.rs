@@ -103,7 +103,7 @@ struct State {
     last_detail: Option<String>,
     last_startup: Option<bool>,
 }
-thread_local! {static UI:RefCell<Option<State>>=RefCell::new(None);static H:Cell<Handles>=Cell::new(Handles::default());static ROWS:RefCell<Vec<(String,isize)>>=RefCell::new(vec![]);static STATUS_OK:Cell<(bool,bool)>=Cell::new((false,false));static DARK:Cell<bool>=Cell::new(false);static THEME:Cell<ThemeMode>=Cell::new(ThemeMode::Auto);static ABOUT:Cell<bool>=Cell::new(false);static STARTED:Cell<bool>=Cell::new(false);static MAIN_CONTROLS:RefCell<Vec<HWND>>=RefCell::new(vec![]);static NAV_CONTROLS:RefCell<Vec<HWND>>=RefCell::new(vec![]);}
+thread_local! {static UI:RefCell<Option<State>>=const { RefCell::new(None) };static H:Cell<Handles>=Cell::new(Handles::default());static ROWS:RefCell<Vec<(String,isize)>>=const { RefCell::new(vec![]) };static STATUS_OK:Cell<(bool,bool)>=const { Cell::new((false,false)) };static DARK:Cell<bool>=const { Cell::new(false) };static THEME:Cell<ThemeMode>=const { Cell::new(ThemeMode::Auto) };static ABOUT:Cell<bool>=const { Cell::new(false) };static STARTED:Cell<bool>=const { Cell::new(false) };static MAIN_CONTROLS:RefCell<Vec<HWND>>=const { RefCell::new(vec![]) };static NAV_CONTROLS:RefCell<Vec<HWND>>=const { RefCell::new(vec![]) };}
 fn h() -> Handles {
     H.with(Cell::get)
 }
@@ -895,6 +895,8 @@ unsafe fn rounded(dc: isize, r: &RECT, bg: u32, border: u32, radius: i32) {
     SelectObject(dc, op);
     SelectObject(dc, ob);
 }
+// Native layout helper keeps the four coordinates explicit at its call sites.
+#[expect(clippy::too_many_arguments)]
 unsafe fn label(dc: isize, s: &str, x: i32, y: i32, w: i32, hh: i32, color: u32, font: isize) {
     draw_label(dc, s, rect(x, y, w, hh), color, font, false);
 }
@@ -1624,6 +1626,8 @@ unsafe extern "system" fn wnd(window: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         DefWindowProcW(window, m, w, l)
     }
 }
+// Mirrors the native CreateWindowExW geometry and control ID.
+#[expect(clippy::too_many_arguments)]
 fn control(c: &str, s: &str, style: u32, x: i32, y: i32, w: i32, hh: i32, id: usize) -> HWND {
     unsafe {
         let h = h();
@@ -1929,8 +1933,8 @@ pub fn run() {
             })
         });
         let instance = GetModuleHandleW(null());
-        let icon = LoadImageW(instance, 1 as *const u16, 1, 32, 32, 0);
-        let small_icon = LoadImageW(instance, 1 as *const u16, 1, 16, 16, 0);
+        let icon = LoadImageW(instance, std::ptr::without_provenance::<u16>(1), 1, 32, 32, 0);
+        let small_icon = LoadImageW(instance, std::ptr::without_provenance::<u16>(1), 1, 16, 16, 0);
         if icon == 0 || small_icon == 0 {
             msg("Không nạp được icon Network Switch từ resource EXE.", 0x10);
             return;
