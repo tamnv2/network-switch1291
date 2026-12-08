@@ -1,0 +1,12 @@
+/target/
+/dist/
+config.json
+config.json.*
+network.log*
+.env
+.env.*
+secrets/
+*.pfx
+*.pem
+*.key
+profile/
