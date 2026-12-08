@@ -59,6 +59,8 @@ fn connect_status(h: &str) -> Result<(), Failure> {
         (_, Some("ADAPTER")) => ("ADAPTER", false),
         (_, Some("DNS")) => ("DNS", false),
         (_, Some("UPSTREAM_TIMEOUT")) => ("UPSTREAM_TIMEOUT", true),
+        (_, Some("DNS_TIMEOUT")) => ("DNS_TIMEOUT", true),
+        (_, Some("TCP_TIMEOUT")) => ("TCP_TIMEOUT", true),
         (_, Some("TCP")) => ("TCP", false),
         (502 | 503 | 504, _) => ("CONNECT", true),
         _ => ("CONNECT", false),
@@ -117,17 +119,13 @@ pub fn policy(chrome: bool) -> Result<(), Failure> {
     }
     Ok(())
 }
-async fn once(p: &Proxy, u: &reqwest::Url, log: &Logger, label: &str, attempt: usize) -> Result<u16, Failure> {
+async fn transport(port: u16, u: &reqwest::Url, log: &Logger, label: &str, attempt: usize, limit: Duration) -> Result<u16, Failure> {
     let host = u.host_str().unwrap();
     let authority = format!("{host}:443");
-    let mut phase = "ADAPTER";
-    let whole = Instant::now();
-    let result = timeout(ATTEMPT_TIMEOUT, async {
-        p.validate().map_err(|e| Failure::new("ADAPTER_OR_LISTENER", e.to_string(), false))?;
-        log_stage(log,label,attempt,phase,whole);
-        phase = "LOCAL_TCP";
+    let mut phase = "LOCAL_TCP";
+    let result = timeout(limit, async {
         let t = Instant::now();
-        let mut s = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,p.port)).await.map_err(|e|io_failure(phase,e))?;
+        let mut s = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.map_err(|e|io_failure(phase,e))?;
         log_stage(log,label,attempt,phase,t);
         phase = "CONNECT";
         let t = Instant::now();
@@ -156,8 +154,21 @@ async fn once(p: &Proxy, u: &reqwest::Url, log: &Logger, label: &str, attempt: u
     }).await;
     match result {
         Ok(r) => r,
-        Err(_) => Err(Failure::new(phase,"attempt timeout (15s)",true)),
+        Err(_) => Err(Failure::new(phase,format!("attempt timeout ({}ms)",limit.as_millis()),true)),
     }
+}
+pub fn proxy_failure(e: io::Error) -> Failure {
+    let phase = if e.to_string() == "proxy listener stopped" { "LISTENER" } else { "ADAPTER" };
+    Failure::new(phase, e.to_string(), false)
+}
+pub fn launch_allowed(code: u16) -> bool { (200..300).contains(&code) }
+async fn once(p: &Proxy, u: &reqwest::Url, log: &Logger, label: &str, attempt: usize) -> Result<u16, Failure> {
+    let started = Instant::now();
+    p.validate().map_err(proxy_failure)?;
+    log_stage(log,label,attempt,"ADAPTER",started);
+    let remain = ATTEMPT_TIMEOUT.saturating_sub(started.elapsed());
+    if remain.is_zero() { return Err(Failure::new("ADAPTER","attempt timeout",true)); }
+    transport(p.port,u,log,label,attempt,remain).await
 }
 pub async fn run(p: Arc<Proxy>, raw: String, log: Logger, label: String, chrome: bool) -> Result<u16, Failure> {
     let u = validate_url(&raw)?;
@@ -193,10 +204,69 @@ mod tests {
         assert_eq!(connect_status("HTTP/1.1 502 Bad Gateway\r\nx-ns-connect-phase: DNS\r\n\r\n").unwrap_err().phase,"DNS");
         assert!(connect_status("HTTP/1.1 502 Bad Gateway\r\nx-ns-connect-phase: UPSTREAM_TIMEOUT\r\n\r\n").unwrap_err().retry);
         assert_eq!(status("HTTP/1.1 403 Forbidden\r\n\r\n","HTTP").unwrap(),403);
+        assert!(launch_allowed(204));
+        for code in [301,401,403,407,500,503] { assert!(!launch_allowed(code)); }
     }
     #[tokio::test] async fn header_reader_preserves_tunnel() {
         let mut data = &b"HTTP/1.1 200 OK\r\n\r\nTLS"[..];
         assert!(headers(&mut data,"CONNECT").await.is_ok());
         assert_eq!(data,b"TLS");
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    fn logger() -> Logger {
+        Logger(Arc::new(std::sync::Mutex::new(std::env::temp_dir().join("ns-selftest-test.log"))))
+    }
+    #[tokio::test]
+    async fn slow_connect_is_bounded_and_retryable() {
+        let l = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut s,_) = l.accept().await.unwrap();
+            let _ = headers(&mut s,"CONNECT").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let e = transport(port,&validate_url("https://example.com/").unwrap(),&logger(),"test",1,Duration::from_millis(150)).await.unwrap_err();
+        assert_eq!(e.phase,"CONNECT");
+        assert!(e.retry);
+        task.abort();
+    }
+    #[tokio::test]
+    async fn invalid_tls_is_not_retried() {
+        let l = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut s,_) = l.accept().await.unwrap();
+            let _ = headers(&mut s,"CONNECT").await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            let mut buf = [0u8;4096];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(b"not a TLS record").await;
+            let _ = s.shutdown().await;
+        });
+        let e = transport(port,&validate_url("https://example.com/").unwrap(),&logger(),"test",1,Duration::from_secs(5)).await.unwrap_err();
+        assert_eq!(e.phase,"TLS");
+        assert!(!e.retry);
+        task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn dead_listener_is_not_https_success() {
+        let l = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let e = transport(port,&validate_url("https://example.com/").unwrap(),&logger(),"test",1,Duration::from_secs(2)).await.unwrap_err();
+        assert_eq!(e.phase,"LOCAL_TCP");
+    }
+    #[test]
+    fn console_spawn_exit_and_bad_exe() {
+        let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+        let status = std::process::Command::new(cmd).args(["/D","/C","exit 7"]).status().unwrap();
+        assert_eq!(status.code(),Some(7));
+        let bad = std::env::temp_dir().join("network-switch-no-such-executable-v115.exe");
+        assert!(std::process::Command::new(bad).spawn().is_err());
     }
 }
