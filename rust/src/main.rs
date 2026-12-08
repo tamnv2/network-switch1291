@@ -5,6 +5,8 @@ mod model;
 #[cfg(windows)]
 mod net;
 #[cfg(windows)]
+mod cloud_route;
+#[cfg(windows)]
 mod shell;
 #[cfg(windows)]
 fn main() {

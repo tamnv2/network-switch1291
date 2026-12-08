@@ -1,0 +1,71 @@
+name: Rust v1.1.9 validation and RC publication
+on:
+  push:
+    branches: ["dev/v1.1.9-cloud-run-compat"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: network-switch-v119-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Regression tests
+        run: cargo test --target x86_64-pc-windows-msvc --all-targets
+      - name: Build portable Windows x64 candidate
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Candidate SHA256 and source provenance
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force candidate | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/network-switch1291.exe candidate/NetworkSwitch1291.exe
+          $h = (Get-FileHash candidate/NetworkSwitch1291.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "EXE_SHA256=$h"
+          "$h  NetworkSwitch1291.exe" | Set-Content -Encoding ascii candidate/SHA256SUMS.txt
+          "${{ github.sha }}" | Set-Content -Encoding ascii candidate/COMMIT.txt
+          Copy-Item CLOUD_RUN_HANDOVER.md candidate/CLOUD_RUN_HANDOVER.md
+          Copy-Item Cargo.lock candidate/Cargo.lock
+          $b = [IO.File]::ReadAllBytes((Resolve-Path candidate/NetworkSwitch1291.exe))
+          if ($b.Length -lt 256 -or $b[0] -ne 77 -or $b[1] -ne 90) { throw 'Invalid executable' }
+          $pe = [BitConverter]::ToInt32($b,60)
+          if ([BitConverter]::ToUInt32($b,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($b,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($b,$pe+24) -ne 0x20b -or [BitConverter]::ToUInt16($b,$pe+24+68) -ne 2) { throw 'Not Windows x64 GUI PE' }
+          Write-Host 'PE AMD64 GUI verified.'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetworkSwitch1291-v1.1.9-Windows-x64-candidate
+          path: rust/candidate/
+          if-no-files-found: error
+
+  publish-rc:
+    needs: windows-x64
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: NetworkSwitch1291-v1.1.9-Windows-x64-candidate
+          path: candidate
+      - name: Verify and publish RC
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $hash = (Get-FileHash candidate/NetworkSwitch1291.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = ((Get-Content candidate/SHA256SUMS.txt -Raw).Trim() -split '\s+')[0]
+          if ($hash -ne $expected -or (Get-Content candidate/COMMIT.txt -Raw).Trim() -ne '${{ github.sha }}') { throw 'Candidate provenance mismatch' }
+          Rename-Item candidate/NetworkSwitch1291.exe NetworkSwitch1291_v1.1.9_RC_x64.exe
+          "$hash  NetworkSwitch1291_v1.1.9_RC_x64.exe" | Set-Content -Encoding ascii candidate/SHA256SUMS.txt
+          $notes = "CI-tested Windows x64 portable RC; Cloud Run compatibility via Windows-selected HTTP proxy, local-only readiness. Actual company PAC, TLS/application request, GUI and production acceptance not tested. No Cloud Run/Pickface deployment. Build: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          gh release create v1.1.9-rc.1 --repo '${{ github.repository }}' --target '${{ github.sha }}' --title 'Network Switch 1291 v1.1.9 RC1' --prerelease --notes $notes candidate/NetworkSwitch1291_v1.1.9_RC_x64.exe candidate/SHA256SUMS.txt candidate/COMMIT.txt candidate/CLOUD_RUN_HANDOVER.md candidate/Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'RC publication failed' }

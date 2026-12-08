@@ -244,7 +244,7 @@ impl State {
         let detail=selected().and_then(|i|self.cfg.apps.get(i)).map(|a|{
    let mut s=a.path.clone();
    if let Some(v)=self.sessions.get(&key(&a.path)){
-    if v.pending{s+="\r\nĐang kiểm tra HTTPS qua Wi-Fi (15 giây/lần, tối đa 2 lần)...";}
+    if v.pending{s+="\r\nĐang kiểm tra Proxy cục bộ...";}
     if let Some(p)=&v.proxy{
      if a.mode()==ProxyMode::Shared{
     let count=self.sessions.values().filter(|s|s.proxy.as_ref().is_some_and(|x|Arc::ptr_eq(x,p))).count();
@@ -459,7 +459,7 @@ impl State {
             return;
         }
         if a.wifi {
-            if a.chrome{if !matches!(chrome_running(),Ok(false)){msg("Chrome vẫn đang chạy hoặc không xác minh được trạng thái. Hãy lưu công việc, thoát Chrome từ menu ⋮ > Thoát rồi mở lại bằng Network Switch. Không tự đóng tiến trình.",0x30);return}}else if !ask("Hãy đóng HẲN mọi phiên ứng dụng đang chạy, kể cả tiến trình chạy nền. Chương trình sẽ kiểm tra HTTPS qua Proxy trước khi mở. Chỉ lưu lượng hỗ trợ Proxy mới sử dụng Wi-Fi. Tiếp tục?"){return}
+            if a.chrome{if !matches!(chrome_running(),Ok(false)){msg("Chrome vẫn đang chạy hoặc không xác minh được trạng thái. Hãy lưu công việc, thoát Chrome từ menu ⋮ > Thoát rồi mở lại bằng Network Switch. Không tự đóng tiến trình.",0x30);return}}else if !ask("Hãy đóng HẲN mọi phiên ứng dụng đang chạy, kể cả tiến trình chạy nền. Chương trình kiểm tra Proxy cục bộ trước khi mở. Chỉ lưu lượng hỗ trợ Proxy mới sử dụng Wi-Fi theo chính sách mạng. Tiếp tục?"){return}
             let p = match self.ensure_proxy(i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -474,10 +474,10 @@ impl State {
             self.status();
             let tx=self.probe_tx.clone();
             let window=h().window;
-            // Same v1.1.4 blocking reqwest client, on the existing runtime's worker.
-            self.rt.as_ref().unwrap().spawn_blocking(move || {
+            // Local readiness, on the existing event-driven runtime.
+            self.rt.as_ref().unwrap().spawn(async move {
                 let before=p.stats.requests.load(Relaxed);
-                let result=net::probe(&p).map_err(|e|e.to_string());
+                let result=net::probe(&p).await.map_err(|e|e.to_string());
                 let requests=p.stats.requests.load(Relaxed).saturating_sub(before);
                 if tx.send(ProbeDone{key:k,result,requests}).is_ok(){
                     unsafe{PostMessageW(window,PROBE_DONE,0,0);}
@@ -500,14 +500,14 @@ impl State {
             match done.result{
                 Ok(code)=>{
                     if let Some(p)=proxy{
-                        self.log.log(&format!("[{}] SELFTEST verified TLS HTTP={code}; proxy={}; business NOT_TESTED",name(&a.path),p.url()));
+                        self.log.log(&format!("[{}] SELFTEST LOCAL_READY HTTP={code}; proxy={}; upstream/TLS/business NOT_TESTED",name(&a.path),p.url()));
                         self.spawn_app(a,Some(p),probes);
                     }
                 }
                 Err(e)=>{
                     self.log.log(&format!("[{}] SELFTEST FAILED: {e}",name(&a.path)));
                     self.status();
-                    msg("Kiểm tra HTTPS qua Proxy thất bại. Không khởi chạy ứng dụng. Xem log để kiểm tra.",0x10);
+                    msg("Proxy cục bộ chưa sẵn sàng. Không khởi chạy ứng dụng. Xem log để kiểm tra.",0x10);
                 }
             }
         }
@@ -520,6 +520,7 @@ impl State {
         let mut cmd=Command::new(&a.path);
         if let Some(d)=Path::new(&a.path).parent(){cmd.current_dir(d);}
         if let Some(p)=&proxy{
+            if !p.is_open(){msg("Proxy đã dừng. Hãy mở lại ứng dụng.",0x30);return;}
             let url = p.url();
             for env in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
                 cmd.env_remove(env);

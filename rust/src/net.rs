@@ -1,4 +1,4 @@
-use crate::model::public_ip;
+use crate::{model::public_ip,cloud_route};
 use hyper::{
     body::HttpBody, server::conn::Http, service::service_fn, Body, Client, Method, Request,
     Response, StatusCode, Uri,
@@ -19,6 +19,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     runtime::Runtime,
     sync::watch,
     time::timeout,
@@ -238,6 +239,7 @@ fn dns_candidates(ips: impl IntoIterator<Item = SocketAddr>) -> io::Result<Vec<S
     Err(err("no allowed public IPv4 address"))
 }
 fn error_kind(e: &io::Error) -> String {
+    if e.to_string().starts_with("CLOUD_ROUTE_") || e.to_string().starts_with("UPSTREAM_PROXY_"){return e.to_string();}
     match e.kind() {
         io::ErrorKind::TimedOut => "timeout".into(),
         io::ErrorKind::ConnectionRefused => "connection refused".into(),
@@ -323,6 +325,19 @@ impl Dial {
     async fn inner(&self, uri: Uri, is_connect: bool) -> io::Result<TcpStream> {
         let (host, port) = destination(&uri, is_connect)?;
         let name = self.adapter.clone();
+        if is_connect && cloud_route::matches(&host,port){
+            match cloud_route::resolve_for_connect().await?{
+                cloud_route::Route::Direct=>self.log.log(&format!("[{}] Cloud Run route=WINDOWS_DIRECT; selected Wi-Fi; no fallback",self.label)),
+                cloud_route::Route::HttpProxy{host:proxy_host,port:proxy_port}=>{
+                    self.log.log(&format!("[{}] Cloud Run route=WINDOWS_REQUIRED_HTTP_PROXY; selected Wi-Fi; no fallback",self.label));
+                    let mut upstream=timeout(Duration::from_secs(12),connect_policy_proxy(&name,&proxy_host,proxy_port)).await.map_err(|_|err("UPSTREAM_PROXY_TCP_TIMEOUT"))??;
+                    let authority=uri.authority().ok_or_else(||err("invalid destination"))?.as_str();
+                    timeout(Duration::from_secs(15),open_proxy_tunnel(&mut upstream,authority)).await.map_err(|_|err("UPSTREAM_PROXY_CONNECT_TIMEOUT"))??;
+                    self.log.log(&format!("[{}] Cloud Run upstream CONNECT 2xx; application TLS/business NOT_TESTED",self.label));
+                    return Ok(upstream);
+                }
+            }
+        }
         let r = timeout(Duration::from_secs(12), async move {
             let a = wifi_by_name(&name)?;
             let ips = tokio::net::lookup_host((host.as_str(), port))
@@ -352,6 +367,66 @@ impl Dial {
         r.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timeout"))?
     }
 }
+
+// Only the explicit Windows-selected upstream may be a private corporate proxy.
+// Direct destinations continue to use dns_candidates/public_ip unchanged.
+async fn connect_policy_proxy(adapter:&str,host:&str,port:u16)->io::Result<TcpStream>{
+    let a=wifi_by_name(adapter)?;
+    let ips=tokio::net::lookup_host((host,port)).await.map_err(|_|err("UPSTREAM_PROXY_DNS_FAILED"))?;
+    let ips:Vec<_>=ips.filter_map(|addr|match addr{
+        SocketAddr::V4(v) if !v.ip().is_loopback()&&!v.ip().is_unspecified()&&!v.ip().is_multicast()&&!v.ip().is_link_local()&&!v.ip().is_broadcast()&&*v.ip()!=a.ip=>Some(v),
+        _=>None,
+    }).collect();
+    if ips.is_empty(){return Err(err("UPSTREAM_PROXY_NO_ALLOWED_ADDRESS"));}
+    let stream=tokio::task::spawn_blocking(move||{
+        let start=std::time::Instant::now();
+        let mut last=err("UPSTREAM_PROXY_TCP_FAILED");
+        for ip in ips{
+            let remain=Duration::from_secs(12).saturating_sub(start.elapsed());
+            if remain.is_zero(){break;}
+            match bound(&a,ip,remain){Ok(s)=>return Ok(s),Err(e)=>last=e}
+        }
+        Err(last)
+    }).await.map_err(|_|err("UPSTREAM_PROXY_WORKER_FAILED"))?.map_err(|e|io::Error::new(e.kind(),format!("UPSTREAM_PROXY_TCP_FAILED ({:?})",e.kind())))?;
+    TcpStream::from_std(stream)
+}
+// Read exactly through the HTTP header terminator, leaving all subsequent
+// tunnel bytes untouched. No TLS interception, payload inspection or auth.
+async fn read_head<S:AsyncRead+Unpin>(s:&mut S)->io::Result<Vec<u8>>{
+    let mut head=Vec::with_capacity(512);
+    for _ in 0..16384{
+        head.push(s.read_u8().await?);
+        if head.ends_with(b"\r\n\r\n"){return Ok(head);}
+    }
+    Err(err("UPSTREAM_PROXY_HEADERS_TOO_LARGE"))
+}
+fn status_code(head:&[u8])->io::Result<u16>{
+    let first=head.split(|b|*b==b'\n').next().unwrap_or_default();
+    let line=std::str::from_utf8(first).map_err(|_|err("UPSTREAM_PROXY_BAD_RESPONSE"))?;
+    let mut parts=line.split_ascii_whitespace();
+    if !matches!(parts.next(),Some("HTTP/1.0"|"HTTP/1.1")){return Err(err("UPSTREAM_PROXY_BAD_RESPONSE"));}
+    let code=parts.next().filter(|s|s.len()==3).and_then(|s|s.parse::<u16>().ok()).filter(|n|(100..=599).contains(n)).ok_or_else(||err("UPSTREAM_PROXY_BAD_RESPONSE"))?;
+    Ok(code)
+}
+async fn open_proxy_tunnel<S:AsyncRead+AsyncWrite+Unpin>(s:&mut S,authority:&str)->io::Result<()>{
+    // Only call for the validated Cloud Run authority from Hyper.
+    let request=format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    s.write_all(request.as_bytes()).await.map_err(|_|err("UPSTREAM_PROXY_CONNECT_WRITE_FAILED"))?;
+    let head=read_head(s).await.map_err(|_|err("UPSTREAM_PROXY_CONNECT_READ_FAILED"))?;
+    let code=status_code(&head)?;
+    match code{
+        200..=299=>Ok(()),
+        403=>Err(io::Error::new(io::ErrorKind::PermissionDenied,"UPSTREAM_PROXY_DENIED_HTTP_403")),
+        407=>Err(io::Error::new(io::ErrorKind::PermissionDenied,"UPSTREAM_PROXY_AUTH_REQUIRED_HTTP_407")),
+        _=>Err(err(&format!("UPSTREAM_PROXY_CONNECT_HTTP_{code}"))),
+    }
+}
+const READY_PATH:&str="/__network_switch_1291_ready";
+const READY_HEADER:&str="x-network-switch-ready";
+fn local_ready_request(r:&Request<Body>)->bool{
+    r.method()==Method::GET && r.uri().scheme().is_none() && r.uri().authority().is_none() && r.uri().path_and_query().is_some_and(|p|p.as_str()==READY_PATH)
+}
+
 fn strip(h: &mut hyper::HeaderMap) {
     let names: Vec<_> = h
         .get_all("connection")
@@ -414,6 +489,9 @@ async fn handle<C>(
 where
     C: hyper::client::connect::Connect + Clone + Send + Sync + 'static,
 {
+    if local_ready_request(&r){
+        return Ok(Response::builder().status(StatusCode::NO_CONTENT).header(READY_HEADER,"1").body(Body::empty()).unwrap());
+    }
     d.stats.requests.fetch_add(1, Relaxed);
     let active = Active::new(d.stats.clone());
     if r.method() == Method::CONNECT {
@@ -428,11 +506,12 @@ where
         }
         let mut up = match d.connect(r.uri().clone(), true).await {
             Ok(v) => v,
-            Err(_) => {
-                return Ok(response(
-                    StatusCode::BAD_GATEWAY,
-                    "Wi-Fi proxy upstream failed",
-                ))
+            Err(e) => {
+                // Report a real policy refusal, not a synthetic successful tunnel.
+                let detail=error_kind(&e);
+                let status=if e.kind()==io::ErrorKind::PermissionDenied && !detail.contains("AUTH_REQUIRED"){StatusCode::FORBIDDEN}else{StatusCode::BAD_GATEWAY};
+                let body=if detail.starts_with("CLOUD_ROUTE_")||detail.starts_with("UPSTREAM_PROXY_"){detail.as_str()}else{"Wi-Fi proxy upstream failed"};
+                return Ok(response(status,body));
             }
         };
         tokio::spawn(async move {
@@ -483,6 +562,7 @@ impl Proxy {
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
+    pub fn is_open(&self)->bool{!*self.stop.borrow() && self.stop.receiver_count()>0}
     pub fn close(&self) {
         let _ = self.stop.send(true);
     }
@@ -546,58 +626,67 @@ fn start_impl(
     rt.spawn(async move{let listener=match TcpListener::from_std(listener){Ok(v)=>v,Err(_)=>return};let dc=dial.clone();let connector=tower::service_fn(move|uri:Uri|{let dc=dc.clone();Box::pin(async move{dc.connect(uri,false).await})});let client=Client::builder().pool_max_idle_per_host(if shared{0}else{8}).pool_idle_timeout(Duration::from_secs(45)).build::<_,Body>(connector);loop{tokio::select!{_ = closed(rx.clone())=>break,res=listener.accept()=>{let (s,_)=match res{Ok(v)=>v,Err(_)=>break};let d=dial.clone();let c=client.clone();let stop=rx.clone();tokio::spawn(async move{let st=stop.clone();let svc=service_fn(move|r|handle(r,d.clone(),c.clone(),st.clone()));let mut http=Http::new();http.http1_only(true).http1_header_read_timeout(Duration::from_secs(10));tokio::select!{_ = closed(stop)=>{},_=http.serve_connection(s,svc).with_upgrades()=>{}}});}}}});
     Ok(p)
 }
-const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-const PROBE_ATTEMPTS: usize = 2;
-// Retry only a timeout. Do not retry certificate errors, rejected CONNECT,
-// HTTP responses or configuration errors. Preserve the v1.1.4 request and TLS client.
-fn retry_timeout<T,E>(mut attempt: impl FnMut(usize)->Result<T,E>, is_timeout:impl Fn(&E)->bool)->Result<T,E> {
-    for number in 1..=PROBE_ATTEMPTS {
-        match attempt(number){
-            Err(e) if number<PROBE_ATTEMPTS && is_timeout(&e)=>continue,
-            result=>return result,
-        }
-    }
-    unreachable!()
+
+// Listener readiness only. A different website must not gate an app launch.
+// Real remote policy and TLS are evaluated by the actual tunnel and application.
+pub async fn probe(p:&Proxy)->io::Result<u16>{
+    if !p.is_open(){return Err(err("proxy listener stopped"));}
+    timeout(Duration::from_secs(3),async{
+        let mut s=TcpStream::connect((Ipv4Addr::LOCALHOST,p.port)).await?;
+        s.write_all(format!("GET {READY_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",p.port).as_bytes()).await?;
+        let head=read_head(&mut s).await?;
+        let code=status_code(&head)?;
+        let text=String::from_utf8_lossy(&head).to_ascii_lowercase();
+        if code==204&&text.split("\r\n").any(|l|l.trim()=="x-network-switch-ready: 1"){Ok(code)}else{Err(err("proxy listener readiness response invalid"))}
+    }).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"local proxy readiness timeout"))?
 }
-pub fn probe(p: &Proxy) -> Result<u16, reqwest::Error> {
-    let client = reqwest::blocking::Client::builder()
-        .proxy(reqwest::Proxy::all(p.url())?)
-        .timeout(PROBE_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    retry_timeout(|number|{
-        let started=std::time::Instant::now();
-        let result=client.get("https://www.microsoft.com/").send().map(|r|r.status().as_u16());
-        match &result{
-            Ok(code)=>p.log.log(&format!("[{}] SELFTEST attempt={} HTTP={} elapsed_ms={}",p.label,number,code,started.elapsed().as_millis())),
-            Err(e)=>p.log.log(&format!("[{}] SELFTEST attempt={} timeout={} connect={} elapsed_ms={} error={}",p.label,number,e.is_timeout(),e.is_connect(),started.elapsed().as_millis(),e)),
-        }
-        result
-    },reqwest::Error::is_timeout)
-}
+
 #[cfg(test)]
-mod probe_timeout_tests {
+mod cloud_compat_tests{
     use super::*;
-    #[test]fn timeout_budget(){assert_eq!(PROBE_TIMEOUT.as_secs(),15);assert_eq!(PROBE_ATTEMPTS,2);}
-    #[test]fn timeout_then_success(){
-        let mut calls=0;
-        let result=retry_timeout(|_|{calls+=1;if calls==1{Err(true)}else{Ok(403)}},|e|*e);
-        assert_eq!(result,Ok(403));assert_eq!(calls,2);
+    #[test]fn listener_only_no_external_request(){
+        let rt=runtime().unwrap();
+        let l=Logger(Arc::new(Mutex::new(std::env::temp_dir().join("ns-ready-test.log"))));
+        let p=start(&rt,"test".into(),"no adapter required for local check".into(),0,l).unwrap();
+        assert_eq!(rt.block_on(probe(&p)).unwrap(),204);
+        assert_eq!(p.stats.requests.load(Relaxed),0);
+        assert_eq!(p.stats.attempts.load(Relaxed),0);
+        p.close();assert!(rt.block_on(probe(&p)).is_err());
     }
-    #[test]fn no_retry_on_non_timeout_or_http(){
-        let mut calls=0;
-        let r:Result<u16,bool>=retry_timeout(|_|{calls+=1;Err(false)},|e|*e);
-        assert_eq!(r,Err(false));assert_eq!(calls,1);
-        for status in [200,302,401,403,500]{
-            let mut calls=0;
-            let r:Result<u16,bool>=retry_timeout(|_|{calls+=1;Ok(status)},|e|*e);
-            assert_eq!(r,Ok(status));assert_eq!(calls,1);
+    #[tokio::test]
+    async fn required_proxy_connect_preserves_tunnel_bytes(){
+        let (mut c,mut server)=tokio::io::duplex(8192);
+        let mock=tokio::spawn(async move{
+            let h=read_head(&mut server).await.unwrap();
+            let request=String::from_utf8(h).unwrap();
+            assert!(request.starts_with(&format!("CONNECT {}:443 HTTP/1.1\r\n",cloud_route::HOST)));
+            assert!(!request.to_ascii_lowercase().contains("authorization"));
+            server.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
+            let mut b=[0;4];server.read_exact(&mut b).await.unwrap();server.write_all(&b).await.unwrap();
+        });
+        open_proxy_tunnel(&mut c,&format!("{}:443",cloud_route::HOST)).await.unwrap();
+        c.write_all(&[22,3,3,0]).await.unwrap();
+        let mut b=[0;4];c.read_exact(&mut b).await.unwrap();assert_eq!(b,[22,3,3,0]);
+        mock.await.unwrap();
+    }
+    #[tokio::test]
+    async fn upstream_denial_and_auth_never_succeed(){
+        for code in [403,407,502]{
+            let (mut c,mut server)=tokio::io::duplex(8192);
+            let mock=tokio::spawn(async move{
+                read_head(&mut server).await.unwrap();
+                server.write_all(format!("HTTP/1.1 {code} Rejected\r\n\r\n").as_bytes()).await.unwrap();
+            });
+            let e=open_proxy_tunnel(&mut c,&format!("{}:443",cloud_route::HOST)).await.unwrap_err();
+            assert!(e.to_string().contains(&code.to_string()));
+            mock.await.unwrap();
         }
     }
-    #[test]fn two_timeouts_stop(){
-        let mut calls=0;
-        let r:Result<u16,bool>=retry_timeout(|_|{calls+=1;Err(true)},|e|*e);
-        assert_eq!(r,Err(true));assert_eq!(calls,2);
+    #[test]fn local_probe_path_only(){
+        assert!(local_ready_request(&Request::builder().method(Method::GET).uri(READY_PATH).body(Body::empty()).unwrap()));
+        for uri in ["http://example.com/__network_switch_1291_ready","/__network_switch_1291_ready?x=1","/other"]{
+            assert!(!local_ready_request(&Request::builder().method(Method::GET).uri(uri).body(Body::empty()).unwrap()));
+        }
     }
 }
 #[cfg(test)]
