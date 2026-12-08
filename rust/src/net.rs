@@ -12,7 +12,7 @@ use std::{
     os::windows::io::AsRawSocket,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -245,6 +245,7 @@ fn error_kind(e: &io::Error) -> String {
             let t = e.to_string();
             if [
                 "adapter unavailable",
+                "adapter changed",
                 "port not supported",
                 "DNS lookup failed",
                 "DNS returned no addresses",
@@ -292,6 +293,7 @@ pub struct Stats {
 #[derive(Clone)]
 struct Dial {
     adapter: String,
+    identity: Option<(u32, Ipv4Addr)>,
     label: String,
     stats: Arc<Stats>,
     log: Logger,
@@ -323,12 +325,21 @@ impl Dial {
     async fn inner(&self, uri: Uri, is_connect: bool) -> io::Result<TcpStream> {
         let (host, port) = destination(&uri, is_connect)?;
         let name = self.adapter.clone();
+        let identity = self.identity;
+        let log = self.log.clone();
+        let label = self.label.clone();
         let r = timeout(Duration::from_secs(12), async move {
+            let started = std::time::Instant::now();
             let a = wifi_by_name(&name)?;
+            if identity != Some((a.index, a.ip)) { return Err(err("adapter changed")); }
+            log.log(&format!("[{label}] adapter OK elapsed_ms={}", started.elapsed().as_millis()));
+            let dns_start = std::time::Instant::now();
             let ips = tokio::net::lookup_host((host.as_str(), port))
                 .await
                 .map_err(|_| err("DNS lookup failed"))?;
             let ips = dns_candidates(ips)?;
+            log.log(&format!("[{label}] DNS OK elapsed_ms={}", dns_start.elapsed().as_millis()));
+            let tcp_start = std::time::Instant::now();
             let t = tokio::task::spawn_blocking(move || {
                 let start = std::time::Instant::now();
                 let mut last = err("no allowed public IPv4 address");
@@ -346,6 +357,7 @@ impl Dial {
             })
             .await
             .map_err(|_| err("connection worker failed"))??;
+            log.log(&format!("[{label}] TCP OK elapsed_ms={}", tcp_start.elapsed().as_millis()));
             TcpStream::from_std(t)
         })
         .await;
@@ -428,11 +440,18 @@ where
         }
         let mut up = match d.connect(r.uri().clone(), true).await {
             Ok(v) => v,
-            Err(_) => {
-                return Ok(response(
-                    StatusCode::BAD_GATEWAY,
-                    "Wi-Fi proxy upstream failed",
-                ))
+            Err(e) => {
+                let kind = error_kind(&e);
+                let phase = match kind.as_str() {
+                    "adapter unavailable" | "adapter changed" | "interface binding error" | "interface local IP mismatch" => "ADAPTER",
+                    "DNS lookup failed" | "DNS returned no addresses" => "DNS",
+                    "DNS returned loopback only" | "DNS returned no IPv4 addresses" | "no allowed public IPv4 address" | "port not supported" => "POLICY",
+                    "timeout" => "UPSTREAM_TIMEOUT",
+                    _ => "TCP",
+                };
+                let mut resp = response(StatusCode::BAD_GATEWAY, "Wi-Fi proxy upstream failed");
+                resp.headers_mut().insert("x-ns-connect-phase", hyper::header::HeaderValue::from_static(phase));
+                return Ok(resp);
             }
         };
         tokio::spawn(async move {
@@ -476,6 +495,9 @@ pub struct Proxy {
     pub port: u16,
     pub stats: Arc<Stats>,
     stop: watch::Sender<bool>,
+    alive: Arc<AtomicBool>,
+    adapter: String,
+    identity: Option<(u32, Ipv4Addr)>,
     label: String,
     log: Logger,
 }
@@ -483,7 +505,14 @@ impl Proxy {
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
+    pub fn validate(&self) -> io::Result<()> {
+        if !self.alive.load(Relaxed) || *self.stop.borrow() { return Err(err("proxy listener stopped")); }
+        let a = wifi_by_name(&self.adapter)?;
+        if self.identity != Some((a.index, a.ip)) { return Err(err("adapter changed")); }
+        Ok(())
+    }
     pub fn close(&self) {
+        self.alive.store(false, Relaxed);
         let _ = self.stop.send(true);
     }
     pub fn report(&self) {
@@ -530,33 +559,27 @@ fn start_impl(
     listener.set_nonblocking(true)?;
     let stats = Arc::new(Stats::default());
     let (stop, rx) = watch::channel(false);
+    let alive = Arc::new(AtomicBool::new(true));
+    let identity = wifi_by_name(&adapter).ok().map(|a| (a.index, a.ip));
     let p = Arc::new(Proxy {
         port,
         stats: stats.clone(),
         stop,
+        alive: alive.clone(),
+        adapter: adapter.clone(),
+        identity,
         label: label.clone(),
         log: log.clone(),
     });
     let dial = Dial {
         adapter,
+        identity,
         label,
         stats,
         log,
     };
-    rt.spawn(async move{let listener=match TcpListener::from_std(listener){Ok(v)=>v,Err(_)=>return};let dc=dial.clone();let connector=tower::service_fn(move|uri:Uri|{let dc=dc.clone();Box::pin(async move{dc.connect(uri,false).await})});let client=Client::builder().pool_max_idle_per_host(if shared{0}else{8}).pool_idle_timeout(Duration::from_secs(45)).build::<_,Body>(connector);loop{tokio::select!{_ = closed(rx.clone())=>break,res=listener.accept()=>{let (s,_)=match res{Ok(v)=>v,Err(_)=>break};let d=dial.clone();let c=client.clone();let stop=rx.clone();tokio::spawn(async move{let st=stop.clone();let svc=service_fn(move|r|handle(r,d.clone(),c.clone(),st.clone()));let mut http=Http::new();http.http1_only(true).http1_header_read_timeout(Duration::from_secs(10));tokio::select!{_ = closed(stop)=>{},_=http.serve_connection(s,svc).with_upgrades()=>{}}});}}}});
+    rt.spawn(async move{let listener=match TcpListener::from_std(listener){Ok(v)=>v,Err(_)=>{alive.store(false, Relaxed);return}};let dc=dial.clone();let connector=tower::service_fn(move|uri:Uri|{let dc=dc.clone();Box::pin(async move{dc.connect(uri,false).await})});let client=Client::builder().pool_max_idle_per_host(if shared{0}else{8}).pool_idle_timeout(Duration::from_secs(45)).build::<_,Body>(connector);loop{tokio::select!{_ = closed(rx.clone())=>break,res=listener.accept()=>{let (s,_)=match res{Ok(v)=>v,Err(_)=>break};let d=dial.clone();let c=client.clone();let stop=rx.clone();tokio::spawn(async move{let st=stop.clone();let svc=service_fn(move|r|handle(r,d.clone(),c.clone(),st.clone()));let mut http=Http::new();http.http1_only(true).http1_header_read_timeout(Duration::from_secs(10));tokio::select!{_ = closed(stop)=>{},_=http.serve_connection(s,svc).with_upgrades()=>{}}});}}}alive.store(false, Relaxed);});
     Ok(p)
-}
-pub fn probe(p: &Proxy) -> Result<u16, reqwest::Error> {
-    let client = reqwest::blocking::Client::builder()
-        .proxy(reqwest::Proxy::all(p.url())?)
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    Ok(client
-        .get("https://www.microsoft.com/")
-        .send()?
-        .status()
-        .as_u16())
 }
 #[cfg(test)]
 mod tests {
