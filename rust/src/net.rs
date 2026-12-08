@@ -304,6 +304,7 @@ struct Dial {
 impl Dial {
     async fn connect(&self, uri: Uri, is_connect: bool) -> io::Result<TcpStream> {
         self.stats.attempts.fetch_add(1, Relaxed);
+        let started = std::time::Instant::now();
         let r = self.inner(uri, is_connect).await;
         match &r {
             Ok(s) => {
@@ -317,9 +318,10 @@ impl Dial {
             Err(e) => {
                 self.stats.failed.fetch_add(1, Relaxed);
                 self.log.log(&format!(
-                    "[{}] upstream FAILED ({}); no fallback",
+                    "[{}] upstream FAILED ({}); elapsed_ms={}; no fallback",
                     self.label,
-                    error_kind(e)
+                    error_kind(e),
+                    started.elapsed().as_millis()
                 ));
             }
         }
@@ -433,6 +435,11 @@ where
     C: hyper::client::connect::Connect + Clone + Send + Sync + 'static,
 {
     d.stats.requests.fetch_add(1, Relaxed);
+    // Re-evaluate known system proxy/PAC configuration on each new request, not by polling.
+    if crate::probe::policy(false).is_err() {
+        d.log.log(&format!("[{}] request blocked by proxy policy",d.label));
+        return Ok(response(StatusCode::FORBIDDEN,"Proxy policy not verified"));
+    }
     let active = Active::new(d.stats.clone());
     if r.method() == Method::CONNECT {
         if destination(r.uri(), true).is_err() {
