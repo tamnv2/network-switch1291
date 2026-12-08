@@ -1933,8 +1933,22 @@ pub fn run() {
             })
         });
         let instance = GetModuleHandleW(null());
-        let icon = LoadImageW(instance, std::ptr::without_provenance::<u16>(1), 1, 32, 32, 0);
-        let small_icon = LoadImageW(instance, std::ptr::without_provenance::<u16>(1), 1, 16, 16, 0);
+        let icon = LoadImageW(
+            instance,
+            std::ptr::without_provenance::<u16>(1),
+            1,
+            32,
+            32,
+            0,
+        );
+        let small_icon = LoadImageW(
+            instance,
+            std::ptr::without_provenance::<u16>(1),
+            1,
+            16,
+            16,
+            0,
+        );
         if icon == 0 || small_icon == 0 {
             msg("Không nạp được icon Network Switch từ resource EXE.", 0x10);
             return;
