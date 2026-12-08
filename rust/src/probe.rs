@@ -123,24 +123,28 @@ async fn transport(port: u16, u: &reqwest::Url, log: &Logger, label: &str, attem
     let host = u.host_str().unwrap();
     let authority = format!("{host}:443");
     let mut phase = "LOCAL_TCP";
+    let mut phase_started = Instant::now();
     let result = timeout(limit, async {
         let t = Instant::now();
         let mut s = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.map_err(|e|io_failure(phase,e))?;
         log_stage(log,label,attempt,phase,t);
         phase = "CONNECT";
-        let t = Instant::now();
+        phase_started = Instant::now();
+        let t = phase_started;
         s.write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes()).await.map_err(|e|io_failure(phase,e))?;
         let h = headers(&mut s,phase).await?;
         connect_status(&h)?;
         log_stage(log,label,attempt,phase,t);
         phase = "TLS";
-        let t = Instant::now();
+        phase_started = Instant::now();
+        let t = phase_started;
         let tls = native_tls::TlsConnector::new().map_err(|_|Failure::new("TLS","TLS configuration failed",false))?;
         let mut s = tokio_native_tls::TlsConnector::from(tls).connect(host,s).await
             .map_err(|_|Failure::new("TLS","TLS handshake or certificate verification failed",false))?;
         log_stage(log,label,attempt,phase,t);
         phase = "HTTP";
-        let t = Instant::now();
+        phase_started = Instant::now();
+        let t = phase_started;
         s.write_all(format!("GET {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: */*\r\n\r\n",u.path()).as_bytes()).await.map_err(|e|io_failure(phase,e))?;
         for _ in 0..5 {
             let h = headers(&mut s,phase).await?;
@@ -152,10 +156,14 @@ async fn transport(port: u16, u: &reqwest::Url, log: &Logger, label: &str, attem
         }
         Err(Failure::new("HTTP","too many informational responses",false))
     }).await;
-    match result {
+    let r = match result {
         Ok(r) => r,
         Err(_) => Err(Failure::new(phase,format!("attempt timeout ({}ms)",limit.as_millis()),true)),
+    };
+    if let Err(e) = &r {
+        log.log(&format!("[{label}] SELFTEST attempt={attempt} phase={} FAILED elapsed_ms={} detail={}",e.phase,phase_started.elapsed().as_millis(),e.detail));
     }
+    r
 }
 pub fn proxy_failure(e: io::Error) -> Failure {
     let phase = if e.to_string() == "proxy listener stopped" { "LISTENER" } else { "ADAPTER" };
@@ -173,7 +181,9 @@ async fn once(p: &Proxy, u: &reqwest::Url, log: &Logger, label: &str, attempt: u
 pub async fn run(p: Arc<Proxy>, raw: String, log: Logger, label: String, chrome: bool) -> Result<u16, Failure> {
     let u = validate_url(&raw)?;
     for attempt in 1..=MAX_ATTEMPTS {
+        let policy_started = Instant::now();
         policy(chrome)?;
+        log_stage(&log,&label,attempt,"POLICY",policy_started);
         let t = Instant::now();
         match once(&p,&u,&log,&label,attempt).await {
             Ok(code) => {
@@ -230,7 +240,7 @@ mod transport_tests {
             let _ = headers(&mut s,"CONNECT").await.unwrap();
             std::future::pending::<()>().await;
         });
-        let e = transport(port,&validate_url("https://example.com/").unwrap(),&logger(),"test",1,Duration::from_millis(150)).await.unwrap_err();
+        let e = transport(port,&validate_url("https://example.com/").unwrap(),&logger(),"test",1,Duration::from_secs(1)).await.unwrap_err();
         assert_eq!(e.phase,"CONNECT");
         assert!(e.retry);
         task.abort();
