@@ -2,7 +2,28 @@ use serde::{Serialize, Deserialize};
 use sha2::{Digest, Sha256};
 use std::{path::{Path,PathBuf}, io, fs, net::Ipv4Addr};
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct App { pub path:String, #[serde(default)] pub chrome:bool, #[serde(default)] pub wifi:bool, #[serde(default)] pub port:u16 }
+pub struct App { pub path:String, #[serde(default)] pub chrome:bool, #[serde(default)] pub wifi:bool, #[serde(default)] pub port:u16, #[serde(default, skip_serializing_if="is_false")] pub shared:bool }
+fn is_false(v:&bool)->bool{!*v}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ProxyMode { Default, Separate, Shared }
+impl ProxyMode {
+    pub fn label(self)->&'static str { match self { Self::Default=>"Mặc định Windows",Self::Separate=>"Proxy riêng",Self::Shared=>"Proxy dùng chung" } }
+}
+impl App {
+    pub fn mode(&self)->ProxyMode{if !self.wifi{ProxyMode::Default}else if self.shared{ProxyMode::Shared}else{ProxyMode::Separate}}
+    pub fn set_mode(&mut self,mode:ProxyMode){self.wifi=mode!=ProxyMode::Default;self.shared=mode==ProxyMode::Shared;}
+}
+// Weak references never keep a listener alive. Each application owns its Arc.
+pub struct SharedRegistry<K,V>{entries:std::collections::HashMap<K,std::sync::Weak<V>>}
+impl<K,V> Default for SharedRegistry<K,V>{fn default()->Self{Self{entries:std::collections::HashMap::new()}}}
+impl<K:Eq+std::hash::Hash,V> SharedRegistry<K,V>{
+    pub fn acquire<E>(&mut self,key:K,create:impl FnOnce()->Result<std::sync::Arc<V>,E>)->Result<std::sync::Arc<V>,E>{
+        if let Some(v)=self.entries.get(&key).and_then(std::sync::Weak::upgrade){return Ok(v)}
+        let v=create()?;self.entries.insert(key,std::sync::Arc::downgrade(&v));Ok(v)
+    }
+    pub fn prune(&mut self){self.entries.retain(|_,v|v.strong_count()>0);}
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode { Light, Dark, #[default] Auto }
@@ -38,4 +59,32 @@ pub fn public_ip(ip:Ipv4Addr)->bool{let [a,b,c,_]=ip.octets(); !(a==0||a==10||a=
 #[test] fn shortcut(){let p=r"D:\Apps\Example.exe";assert_eq!(parse_shortcut(&[shortcut_arg(p)]),Some(shortcut_id(p)));assert_eq!(shortcut_id(p),shortcut_id(&p.to_uppercase()));assert_eq!(parse_shortcut(&["--launch-app=bad".into()]),None);}
 #[test] fn chrome(){assert!(is_chrome(r"C:\Chrome\CHROME.EXE"));assert_eq!(chrome_args("http://127.0.0.1:1234"),vec!["--proxy-server=http://127.0.0.1:1234"]);}
 #[test] fn config_compat(){let mut c:Config=serde_json::from_str(r#"{"it_permission_confirmed":true,"apps":[{"path":"C:/Chrome/chrome.exe","chrome":false,"wifi":true,"port":51292},{"path":"c:/chrome/chrome.exe","chrome":true,"wifi":true}]}"#).unwrap();normalize(&mut c);assert_eq!(c.apps.len(),1);assert!(c.apps[0].chrome);assert_eq!(c.apps[0].port,51292);assert!(c.it_permission_confirmed);}
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+    use std::sync::Arc;
+    #[test]
+    fn old_config_remains_separate(){
+        let mut a:App=serde_json::from_str(r#"{"path":"app.exe","wifi":true,"port":12345}"#).unwrap();
+        assert_eq!(a.mode(),ProxyMode::Separate);
+        assert!(!serde_json::to_string(&a).unwrap().contains("\"shared\""));
+        a.set_mode(ProxyMode::Shared);
+        assert_eq!(a.port,12345);
+        let mut a:App=serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(a.mode(),ProxyMode::Shared);
+        a.set_mode(ProxyMode::Default);
+        assert_eq!(a.mode(),ProxyMode::Default);
+    }
+    #[test]
+    fn independent_leases_and_distinct_groups(){
+        let mut r=SharedRegistry::<u32,u32>::default();
+        let a=r.acquire(1,||Ok::<_,()>(Arc::new(10))).unwrap();
+        let b=r.acquire(1,||->Result<Arc<u32>,()>{panic!("unexpected new listener")}).unwrap();
+        let c=r.acquire(2,||Ok::<_,()>(Arc::new(20))).unwrap();
+        assert!(Arc::ptr_eq(&a,&b));assert!(!Arc::ptr_eq(&a,&c));
+        drop(a);assert_eq!(*b,10);drop(b);r.prune();
+        let d=r.acquire(1,||Ok::<_,()>(Arc::new(30))).unwrap();assert_eq!(*d,30);
+    }
 }
