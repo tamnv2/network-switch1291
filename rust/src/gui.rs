@@ -1,6 +1,7 @@
 use crate::{
     model::*,
     net::{self, Logger, Proxy},
+    probe,
     shell::*,
 };
 use std::{
@@ -11,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     ptr::null,
-    sync::{atomic::Ordering::Relaxed, Arc, Mutex},
+    sync::{atomic::Ordering::Relaxed, mpsc, Arc, Mutex},
 };
 use tokio::runtime::Runtime;
 use windows_sys::Win32::{
@@ -26,6 +27,8 @@ const TRAY: u32 = 0x8001;
 const CHROME: u32 = 0x8002;
 const LAUNCH: u32 = 0x8003;
 const UI_REFRESH: u32 = 0x8004;
+const PROBE_DONE: u32 = 0x8005;
+struct ProbeCompletion { key: String, result: Result<u16, probe::Failure> }
 const STATUS_TIMER: usize = 1;
 const LEASE_TIMER: usize = 2;
 const LIST: usize = 101;
@@ -49,18 +52,28 @@ struct Session {
     proxy: Option<Arc<Proxy>>,
     child: Option<Child>,
     probe: u64,
+    pending: bool,
+    probe_status: String,
+    child_log: Option<(Logger, String)>,
     manual: bool,
     retire_since: Option<std::time::Instant>,
 }
 impl Session {
     fn alive(&mut self) -> bool {
-        self.child
-            .as_mut()
-            .map(|c| !matches!(c.try_wait(), Ok(Some(_))))
-            .unwrap_or(false)
+        let Some(child) = self.child.as_mut() else { return false; };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if let Some((log, label)) = self.child_log.take() {
+                    log.log(&format!("[{label}] exit PID={} code={:?} success={}", child.id(), status.code(), status.success()));
+                }
+                self.child = None;
+                false
+            }
+            _ => true,
+        }
     }
     fn busy(&mut self) -> bool {
-        self.alive()
+        self.pending || self.alive()
             || self
                 .proxy
                 .as_ref()
@@ -97,6 +110,8 @@ struct State {
     rt: Option<Runtime>,
     sessions: HashMap<String, Session>,
     shared: SharedRegistry<(String, u32), Proxy>,
+    probe_tx: mpsc::Sender<ProbeCompletion>,
+    probe_rx: mpsc::Receiver<ProbeCompletion>,
     tray: bool,
     rows_ready: bool,
     last_status: Option<String>,
@@ -239,11 +254,12 @@ impl State {
         let detail=selected().and_then(|i|self.cfg.apps.get(i)).map(|a|{
    let mut s=a.path.clone();
    if let Some(v)=self.sessions.get(&key(&a.path)){
+    if !v.probe_status.is_empty(){s+=&format!("\r\n{}",v.probe_status);}
     if let Some(p)=&v.proxy{
      if a.mode()==ProxyMode::Shared{
     let count=self.sessions.values().filter(|s|s.proxy.as_ref().is_some_and(|x|Arc::ptr_eq(x,p))).count();
     s+=&format!("\r\n\r\nProxy dùng chung: {} · {} ứng dụng\r\nTổng nhóm: {}  |  TCP OK: {}  |  Lỗi: {}",p.url(),count,p.stats.requests.load(Relaxed),p.stats.ok.load(Relaxed),p.stats.failed.load(Relaxed));
-    }else{s+=&format!("\r\n\r\nProxy: {}\r\nNgoài test: {}  |  TCP OK: {}  |  Lỗi: {}",p.url(),p.stats.requests.load(Relaxed).saturating_sub(v.probe),p.stats.ok.load(Relaxed),p.stats.failed.load(Relaxed));}return s
+    }else{s+=&format!("\r\n\r\nProxy: {}\r\nTổng request: {}  |  TCP OK: {}  |  Lỗi: {}",p.url(),p.stats.requests.load(Relaxed),p.stats.ok.load(Relaxed),p.stats.failed.load(Relaxed));}return s
     }
    }
    s+"\r\n\r\nChưa mở proxy trong phiên hiện tại."
@@ -345,6 +361,7 @@ impl State {
             wifi: true,
             port: 0,
             shared: false,
+            selftest_url: None,
         });
         if !self.save() {
             self.cfg.apps.pop();
@@ -355,6 +372,7 @@ impl State {
         let a = self.cfg.apps[i].clone();
         let k = key(&a.path);
         if let Some(p) = self.sessions.get(&k).and_then(|v| v.proxy.clone()) {
+            p.validate()?;
             return Ok(p);
         }
         let w = net::wifi()?;
@@ -386,6 +404,7 @@ impl State {
             }
             p
         };
+        p.validate()?;
         self.log.log(&format!(
             "[{}] listener={}; mode={:?}",
             name(&a.path),
@@ -404,10 +423,11 @@ impl State {
         let now = std::time::Instant::now();
         let cfg = &self.cfg;
         self.sessions.retain(|k, s| {
-            if s.manual {
+            let alive = s.alive();
+            if s.manual || s.pending {
                 return true;
             }
-            if s.alive()
+            if alive
                 || (cfg.apps.iter().any(|a| key(&a.path) == *k && a.chrome)
                     && !matches!(chrome_running(), Ok(false)))
             {
@@ -432,120 +452,143 @@ impl State {
         }
     }
     fn launch(&mut self, i: usize) {
-        let Some(a) = self.cfg.apps.get(i).cloned() else {
-            return;
-        };
+        let Some(a) = self.cfg.apps.get(i).cloned() else { return; };
         let k = key(&a.path);
         if valid_exe(&a.path).is_none() {
-            msg("Không tìm thấy file EXE. Hãy thêm lại đường dẫn.", 0x30);
+            self.log.log(&format!("[{}] launch FAILED invalid EXE path; no PID",name(&a.path)));
+            msg("Không tìm thấy file EXE. Hãy thêm lại đường dẫn.",0x30);
             return;
         }
-        if self
-            .sessions
-            .get_mut(&k)
-            .map(Session::alive)
-            .unwrap_or(false)
-        {
-            msg(
-                "Ứng dụng đã được mở trong phiên này. Hãy đóng ứng dụng trước khi khởi chạy lại.",
-                0x30,
-            );
+        if self.sessions.get_mut(&k).is_some_and(|s| s.pending || s.alive()) {
+            msg("Ứng dụng đang kiểm tra hoặc đã được mở trong phiên này.",0x30);
             return;
         }
-        let mut cmd = Command::new(&a.path);
-        if let Some(d) = Path::new(&a.path).parent() {
-            cmd.current_dir(d);
+        if !a.wifi { self.spawn_app(a, None); return; }
+        if a.chrome {
+            if !matches!(chrome_running(),Ok(false)) {
+                msg("Chrome vẫn đang chạy hoặc không xác minh được trạng thái. Hãy thoát Chrome rồi mở lại.",0x30);
+                return;
+            }
+        } else if !ask("Hãy đóng HẲN mọi phiên ứng dụng đang chạy, kể cả tiến trình chạy nền. Chỉ lưu lượng hỗ trợ Proxy mới sử dụng Wi-Fi. Tiếp tục?") { return; }
+        let raw = a.selftest_url.clone().unwrap_or_else(|| probe::DEFAULT_URL.into());
+        if let Err(e) = probe::validate_url(&raw) {
+            self.log.log(&format!("[{}] SELFTEST phase={} error={}",name(&a.path),e.phase,e.detail));
+            msg(&format!("SELFTEST {}: {}",e.phase,e.detail),0x10);
+            return;
         }
-        let mut proxy = None;
-        let mut probes = 0;
-        if a.wifi {
-            if a.chrome{if !matches!(chrome_running(),Ok(false)){msg("Chrome vẫn đang chạy hoặc không xác minh được trạng thái. Hãy lưu công việc, thoát Chrome từ menu ⋮ > Thoát rồi mở lại bằng Network Switch. Không tự đóng tiến trình.",0x30);return}}else if !ask("Hãy đóng HẲN mọi phiên ứng dụng đang chạy, kể cả tiến trình chạy nền. Chương trình sẽ kiểm tra HTTPS qua Proxy trước khi mở. Chỉ lưu lượng hỗ trợ Proxy mới sử dụng Wi-Fi. Tiếp tục?"){return}
-            let p = match self.ensure_proxy(i) {
-                Ok(v) => v,
+        let p = match self.ensure_proxy(i) {
+            Ok(v) => v,
+            Err(e) => {
+                self.log.log(&format!("[{}] SELFTEST phase=ADAPTER_OR_LISTENER error={e}",name(&a.path)));
+                msg(&format!("Không mở được Proxy: {e}"),0x10);
+                return;
+            }
+        };
+        let session = self.sessions.get_mut(&k).unwrap();
+        session.pending = true;
+        session.probe_status = "Đang SELFTEST HTTPS (15 giây/lần, tối đa 2 lần)...".into();
+        session.retire_since = None;
+        session.probe += 1;
+        self.last_detail = None;
+        self.status();
+        let tx = self.probe_tx.clone();
+        let log = self.log.clone();
+        let label = name(&a.path).to_owned();
+        let window = h().window;
+        self.rt.as_ref().unwrap().spawn(async move {
+            let result = probe::run(p,raw,log,label,a.chrome).await;
+            if tx.send(ProbeCompletion{key:k,result}).is_ok() {
+                unsafe { PostMessageW(window,PROBE_DONE,0,0); }
+            }
+        });
+    }
+    fn probe_done(&mut self) {
+        while let Ok(done) = self.probe_rx.try_recv() {
+            let Some(s) = self.sessions.get_mut(&done.key) else { continue; };
+            if !s.pending { continue; }
+            s.pending = false;
+            let Some(a) = self.cfg.apps.iter().find(|a| key(&a.path)==done.key).cloned() else { continue; };
+            let p = s.proxy.clone();
+            let allowed = match done.result {
+                Ok(code) => {
+                    s.probe_status = format!("Proxy HTTPS OK · HTTP {code} · nghiệp vụ chưa kiểm thử");
+                    // A target rejection or redirect is not permission to start a different request.
+                    (200..300).contains(&code)
+                }
                 Err(e) => {
-                    msg(&format!("Không mở được Proxy: {e}"), 0x10);
-                    return;
+                    s.probe_status = format!("SELFTEST {}: {}",e.phase,e.detail);
+                    self.log.log(&format!("[{}] SELFTEST final phase={} error={} launch=BLOCKED",name(&a.path),e.phase,e.detail));
+                    false
                 }
             };
+            let detail = s.probe_status.clone();
             self.last_detail = None;
-            if unsafe { IsWindowVisible(h().window) } != 0 {
-                text(
-                    h().detail,
-                    "Đang kiểm tra HTTPS qua Wi-Fi (tối đa 8 giây)...",
-                );
-                unsafe {
-                    UpdateWindow(h().window);
-                }
+            if allowed {
+                if let Some(p) = p { self.spawn_app(a,Some(p)); }
+            } else {
+                self.status();
+                msg(&format!("{detail}\r\nKhông khởi chạy ứng dụng. Xem nhật ký."),0x10);
             }
-            let before = p.stats.requests.load(Relaxed);
-            let result = net::probe(&p);
-            let s = self.sessions.get_mut(&k).unwrap();
-            s.probe += p.stats.requests.load(Relaxed).saturating_sub(before);
-            probes = s.probe;
-            match result {
-                Ok(code) => self.log.log(&format!(
-                    "[{}] SELFTEST verified TLS HTTP={code}; proxy={}",
-                    name(&a.path),
-                    p.url()
-                )),
-                Err(_) => {
-                    self.log
-                        .log(&format!("[{}] SELFTEST FAILED", name(&a.path)));
-                    msg("Kiểm tra HTTPS qua Proxy thất bại. Không khởi chạy ứng dụng. Xem log để kiểm tra.",0x10);
-                    self.status();
-                    return;
-                }
+        }
+        self.status();
+    }
+    fn spawn_app(&mut self, a: App, proxy: Option<Arc<Proxy>>) {
+        let k = key(&a.path);
+        if self.sessions.get_mut(&k).is_some_and(Session::alive) { return; }
+        let label = name(&a.path).to_owned();
+        let start = std::time::Instant::now();
+        let mut cmd = Command::new(&a.path);
+        if let Some(d) = Path::new(&a.path).parent() { cmd.current_dir(d); }
+        if let Some(p) = &proxy {
+            let check = p.validate().map_err(|e|e.to_string())
+                .and_then(|_|probe::policy(a.chrome).map_err(|e|format!("{}: {}",e.phase,e.detail)));
+            if let Err(e) = check {
+                self.log.log(&format!("[{label}] launch BLOCKED pre-spawn check: {e}"));
+                if let Some(s)=self.sessions.get_mut(&k){s.probe_status=format!("Không mở EXE: {e}");}
+                msg(&format!("Không mở EXE: {e}"),0x10);
+                self.status();
+                return;
             }
             let url = p.url();
-            for env in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
-                cmd.env_remove(env);
-            }
-            for env in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-                cmd.env(env, &url);
-            }
-            cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
+            for env in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY"] { cmd.env_remove(env); }
+            for env in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY"] { cmd.env(env,&url); }
+            cmd.env("NO_PROXY","localhost,127.0.0.1,::1");
             if a.chrome {
-                if !matches!(chrome_running(), Ok(false)) {
+                if !matches!(chrome_running(),Ok(false)) {
+                    self.log.log(&format!("[{label}] launch BLOCKED Chrome already running"));
                     msg("Chrome đang chạy hoặc không xác minh được trạng thái. Hãy thoát Chrome rồi thử lại.",0x30);
                     return;
                 }
                 cmd.args(chrome_args(&url));
             }
-            proxy = Some(p);
         }
         match cmd.spawn() {
             Ok(child) => {
-                self.log.log(&format!(
-                    "[{}] launch PID={} mode_wifi={} chrome={} proxy_env={} chrome_flags={}",
-                    name(&a.path),
-                    child.id(),
-                    a.wifi,
-                    a.chrome,
-                    a.wifi,
-                    a.wifi && a.chrome
-                ));
-                let manual = self.sessions.get(&k).is_some_and(|s| s.manual);
-                self.sessions.insert(
-                    k,
-                    Session {
-                        proxy,
-                        child: Some(child),
-                        probe: probes,
-                        manual,
-                        retire_since: None,
-                    },
-                );
+                self.log.log(&format!("[{label}] launch PID={} mode_wifi={} chrome={} proxy_env={} chrome_flags={} elapsed_ms={}",child.id(),a.wifi,a.chrome,a.wifi,a.wifi&&a.chrome,start.elapsed().as_millis()));
+                let s = self.sessions.entry(k).or_default();
+                s.proxy = proxy;
+                s.child = Some(child);
+                s.child_log = Some((self.log.clone(),label));
+                s.retire_since = None;
+                unsafe { SetTimer(h().window,LEASE_TIMER,15000,None); }
             }
             Err(e) => {
-                msg(&format!("Không mở được ứng dụng: {e}"), 0x10);
+                self.log.log(&format!("[{label}] launch FAILED kind={:?} os_code={:?} elapsed_ms={} no PID",e.kind(),e.raw_os_error(),start.elapsed().as_millis()));
+                if let Some(s)=self.sessions.get_mut(&k){s.probe_status=format!("Không mở EXE: {e}");}
+                msg(&format!("Không mở được ứng dụng: {e}"),0x10);
             }
         }
+        self.last_detail=None;
         self.status();
     }
     fn manual(&mut self, i: usize) {
         if !self.cfg.apps[i].wifi {
             msg("Chuyển ứng dụng sang chế độ Wi-Fi trước.", 0x30);
             return;
+        }
+        if let Err(e)=probe::policy(self.cfg.apps[i].chrome) {
+            self.log.log(&format!("[{}] manual proxy BLOCKED {}",name(&self.cfg.apps[i].path),e.detail));
+            msg(&e.detail,0x10);return;
         }
         match self.ensure_proxy(i) {
             Ok(p) => {
@@ -635,7 +678,7 @@ impl State {
         for s in self.sessions.values() {
             if let Some(p) = &s.proxy {
                 p.report();
-                self.log.log(&format!("Probe requests={}", s.probe));
+                self.log.log(&format!("SELFTEST sessions={}", s.probe));
             }
         }
     }
@@ -1471,7 +1514,7 @@ unsafe extern "system" fn wnd(window: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         let Ok(mut u) = u.try_borrow_mut() else {
             return matches!(
                 m,
-                0x111 | 0x113 | 0x10 | TRAY | CHROME | LAUNCH | UI_REFRESH
+                0x111 | 0x113 | 0x10 | TRAY | CHROME | LAUNCH | UI_REFRESH | PROBE_DONE
             );
         };
         let Some(s) = u.as_mut() else { return false };
@@ -1559,6 +1602,7 @@ unsafe extern "system" fn wnd(window: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                 }
                 true
             }
+            PROBE_DONE => { s.probe_done(); true }
             UI_REFRESH => {
                 if IsWindowVisible(window) != 0 {
                     apply_theme(s.cfg.theme);
@@ -1885,6 +1929,7 @@ pub fn run() {
                         wifi: true,
                         port: 0,
                         shared: false,
+            selftest_url: None,
                     });
                 }
             }
@@ -1916,6 +1961,7 @@ pub fn run() {
         ));
         THEME.with(|v| v.set(cfg.theme));
         DARK.with(|v| v.set(cfg.theme.is_dark(local_hour())));
+        let (probe_tx, probe_rx) = mpsc::channel();
         UI.with(|u| {
             *u.borrow_mut() = Some(State {
                 cfg,
@@ -1925,6 +1971,8 @@ pub fn run() {
                 rt: None,
                 sessions: HashMap::new(),
                 shared: SharedRegistry::default(),
+                probe_tx,
+                probe_rx,
                 tray: false,
                 rows_ready: false,
                 last_status: None,
